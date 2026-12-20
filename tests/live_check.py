@@ -161,6 +161,19 @@ try:
         mouse(4, x, y, 1)
         pump(0.5)
         check("真实右键能收到", "menu" in seen, seen)
+        import clawd_mac as mac
+        top = tk.Toplevel(r)
+        top.geometry("300x200+40+80")
+        pump(0.8)
+        for where, (px, py) in (("普通窗口", (190, 200)), ("螃蟹", (x, y))):
+            print("对照", where, flush=True)
+            mouse(5, px, py)
+            mouse(3, px, py, 1)
+            print("系统报告按键", mac.send(mac.get_class(b"NSEvent"), "pressedMouseButtons", result=ctypes.c_ulong),
+                  "指针", r.winfo_pointerxy(), flush=True)
+            mouse(4, px, py, 1)
+            pump(0.3)
+        top.destroy()
         seen.clear()
         CG.CGEventSetFlags.argtypes = [c_void_p, ctypes.c_uint64]
         for kind in (1, 2):                  # 按住 Control 点左键
