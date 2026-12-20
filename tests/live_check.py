@@ -6,6 +6,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import tkinter as tk
 import traceback
@@ -131,9 +132,9 @@ try:
         seen = []
         for seq in ("<ButtonPress-1>", "<B1-Motion>", "<ButtonRelease-1>"):
             c.cv.bind(seq, lambda e, seq=seq: seen.append(seq), add="+")
-        c.popup = lambda e: seen.append("menu")
-        for click in m.MENU_CLICKS:
-            c.cv.bind(click, lambda e: seen.append("menu"))
+        post = c.menu.tk_popup
+        c.menu.tk_popup = lambda *a: seen.append("menu")
+        r.bind_all("<ButtonPress>", lambda e: print("收到按键", e.num, e.state, e.x, e.y, flush=True))
         pump(1, lambda: c.mode is None)
         x, y = c.x + c.w / 2, c.y + c.foot - 4 * c.px
         mouse(5, x, y)
@@ -155,10 +156,34 @@ try:
         pump(15, lambda: c.mode is None)
         x, y = c.x + c.w / 2, c.y + c.foot - 4 * c.px
         seen.clear()
+        print("右键前", c.mode, c.x, c.y, x, y, m.list_windows())
+        mouse(5, x, y)
         mouse(3, x, y, 1)
         mouse(4, x, y, 1)
         pump(0.5)
         check("真实右键能收到", "menu" in seen, seen)
+        seen.clear()
+        CG.CGEventSetFlags.argtypes = [c_void_p, ctypes.c_uint64]
+        for kind in (1, 2):                  # 按住 Control 点左键
+            e = CG.CGEventCreateMouseEvent(None, kind, Point(x, y), 0)
+            CG.CGEventSetFlags(e, 0x40000)
+            CG.CGEventPost(0, e)
+            pump(0.1)
+        pump(0.5)
+        check("Control 加点击能收到", "menu" in seen, seen)
+        CG.CGEventCreateKeyboardEvent.restype = c_void_p
+        CG.CGEventCreateKeyboardEvent.argtypes = [c_void_p, ctypes.c_uint16, ctypes.c_bool]
+
+        def look():                          # 菜单弹着的时候主循环停着，另开线程截图再按 Esc
+            time.sleep(1.5)
+            subprocess.run(["screencapture", "-x", os.path.join(OUT, "8-menu.png")])
+            for down in (True, False):
+                CG.CGEventPost(0, CG.CGEventCreateKeyboardEvent(None, 53, down))
+        threading.Thread(target=look, daemon=True).start()
+        c.menu.tk_popup = post
+        c.popup(Event(x_root=int(x), y_root=int(y)))
+        pump(0.5)
+        check("菜单关掉后还活着", True)
     for k in m.TRICKS:
         c.mode = None
         c.perform(k, True)
