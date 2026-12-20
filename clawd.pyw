@@ -5,7 +5,6 @@
 状态联动、眼睛跟随、闲置睡觉的思路参考了 github.com/rullerzhou-afk/clawd-on-desk，
 代码和画面均为自行编写。Clawd 形象属于 Anthropic，本程序是非官方的自用小玩具。
 """
-import ctypes
 import json
 import math
 import os
@@ -13,14 +12,18 @@ import random
 import sys
 import time
 import tkinter as tk
-import winreg
-from ctypes import wintypes
 from tkinter import filedialog
 
 import clawd_agents as agents
 from clawd_wardrobe import EXTRAS, GLASSES, HATS, SAY, SETS, SLOTS, TRICKS
 
-KEY = "#010203"      # 透明色
+if sys.platform == "darwin":
+    from clawd_mac import (FONT, FONT_SIZE, KEY, MENU_CLICKS, MONO, autostart, away_seconds, button_style, fullscreen,
+                           list_windows, only_one, prepare, window_rect, work_area)
+else:
+    from clawd_windows import (FONT, FONT_SIZE, KEY, MENU_CLICKS, MONO, autostart, away_seconds, button_style, fullscreen,
+                               list_windows, only_one, prepare, window_rect, work_area)
+
 BODY = "#D97757"
 EYE = "#1A1A1A"
 HEART = "#E8456B"
@@ -34,102 +37,9 @@ HOME = agents.HOME
 SESSIONS = os.path.join(HOME, "sessions")
 CONFIG = os.path.join(HOME, "config.json")
 
-user32 = ctypes.windll.user32
-kernel32 = ctypes.windll.kernel32
-try:
-    ctypes.windll.shcore.SetProcessDpiAwareness(1)
-except (AttributeError, OSError):
-    pass
-
-
-class LastInput(ctypes.Structure):
-    _fields_ = [("cbSize", wintypes.UINT), ("dwTime", wintypes.DWORD)]
-
-
-def away_seconds():
-    """键盘鼠标已经多久没动。"""
-    info = LastInput(ctypes.sizeof(LastInput), 0)
-    user32.GetLastInputInfo(ctypes.byref(info))
-    return ((kernel32.GetTickCount() - info.dwTime) & 0xFFFFFFFF) / 1000
-
-
-def work_area():
-    """主屏去掉任务栏后的区域。"""
-    r = wintypes.RECT()
-    user32.SystemParametersInfoW(0x30, 0, ctypes.byref(r), 0)
-    return r.left, r.top, r.right, r.bottom
-
-
-def fullscreen():
-    """正在全屏打游戏、看视频或放幻灯片。"""
-    state = ctypes.c_int()
-    ctypes.windll.shell32.SHQueryUserNotificationState(ctypes.byref(state))
-    return state.value in (2, 3, 4)
-
-
-RUN_KEY, RUN_NAME = r"Software\Microsoft\Windows\CurrentVersion\Run", "ClawdJetpack"
-
-
-def autostart(on=None):
-    """不传参数是查询，传 True / False 是打开或关闭开机自启。"""
-    with winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, RUN_KEY, 0, winreg.KEY_READ | winreg.KEY_WRITE) as k:
-        if on:
-            me = f'"{sys.executable}"'
-            if not agents.FROZEN:
-                me = f'"{agents.python(True)}" "{os.path.abspath(__file__)}"'
-            winreg.SetValueEx(k, RUN_NAME, 0, winreg.REG_SZ, me)
-        try:
-            if on is False:
-                winreg.DeleteValue(k, RUN_NAME)
-            return bool(winreg.QueryValueEx(k, RUN_NAME)[0])
-        except FileNotFoundError:
-            return False
-
-
 def read_json(path):
     with open(path, encoding="utf-8-sig") as f:
         return json.load(f)
-
-
-# ---------- 找能站的窗口 ----------
-dwm = ctypes.WinDLL("dwmapi")
-win = ctypes.WinDLL("user32")
-ENUM = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
-win.EnumWindows.argtypes = [ENUM, wintypes.LPARAM]
-for fn in (win.IsWindowVisible, win.IsIconic, win.GetWindowTextLengthW):
-    fn.argtypes = [wintypes.HWND]
-win.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
-win.GetClassNameW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
-dwm.DwmGetWindowAttribute.argtypes = [wintypes.HWND, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD]
-
-
-def window_rect(hwnd):
-    """窗口看得见的边框；窗口关了、最小化或隐藏时返回 None。"""
-    if not win.IsWindowVisible(hwnd) or win.IsIconic(hwnd):
-        return None
-    cloaked, r = wintypes.DWORD(), wintypes.RECT()
-    dwm.DwmGetWindowAttribute(hwnd, 14, ctypes.byref(cloaked), 4)
-    if cloaked.value or dwm.DwmGetWindowAttribute(hwnd, 9, ctypes.byref(r), ctypes.sizeof(r)):
-        return None
-    return r.left, r.top, r.right, r.bottom
-
-
-def list_windows():
-    """从最前到最后列出普通窗口：[(句柄, 边框)]。只看位置，不读标题和内容。"""
-    found = []
-
-    def visit(hwnd, _):
-        pid, cls = wintypes.DWORD(), ctypes.create_unicode_buffer(64)
-        win.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
-        if pid.value != os.getpid() and win.GetWindowTextLengthW(hwnd):
-            win.GetClassNameW(hwnd, cls, 64)
-            rect = window_rect(hwnd)
-            if rect and cls.value not in ("Progman", "WorkerW") and rect[2] - rect[0] > 150 and rect[3] - rect[1] > 60:
-                found.append((hwnd, rect))
-        return True
-
-    win.EnumWindows(ENUM(visit), 0)
-    return found
 
 
 # ---------- AI 工具的状态 ----------
@@ -173,9 +83,7 @@ class Clawd:
     def __init__(self):
         self.root = root = tk.Tk()
         root.title("Clawd")
-        root.overrideredirect(True)
-        root.attributes("-topmost", True)
-        root.attributes("-transparentcolor", KEY)
+        prepare(root)
         self.cv = tk.Canvas(root, bg=KEY, highlightthickness=0, cursor="hand2")
         self.cv.pack()
 
@@ -228,7 +136,8 @@ class Clawd:
         self.cv.bind("<ButtonPress-1>", self.press)
         self.cv.bind("<B1-Motion>", self.drag)
         self.cv.bind("<ButtonRelease-1>", self.release)
-        self.cv.bind("<Button-3>", self.popup)
+        for click in MENU_CLICKS:
+            self.cv.bind(click, self.popup)
 
         m = self.menu = tk.Menu(root, tearoff=0)
         dress = tk.Menu(m, tearoff=0)
@@ -322,12 +231,12 @@ class Clawd:
         w.title("Clawd 连接 AI 工具")
         w.resizable(False, False)
         w.attributes("-topmost", True)
-        font = ("Microsoft YaHei UI", 10)
+        font = (FONT, FONT_SIZE)
         text = dict(bg=CREAM, fg="#3D2B24", font=font, anchor="w")
-        tk.Label(w, text="让 Clawd 知道 AI 在忙什么", **{**text, "font": (font[0], 13, "bold")}).grid(sticky="w", columnspan=2)
+        tk.Label(w, text="让 Clawd 知道 AI 在忙什么", **{**text, "font": (FONT, FONT_SIZE + 3, "bold")}).grid(sticky="w", columnspan=2)
         tk.Label(w, text="勾上的会接入：在它的配置里加几条钩子，改之前自动备份。\n"
                          "只在本机记状态和文件夹名，不保存对话内容，也不联网。", justify="left",
-                 **{**text, "fg": "#8A7468", "font": (font[0], 9)}).grid(sticky="w", columnspan=2, pady=(2, 10))
+                 **{**text, "fg": "#8A7468", "font": (FONT, FONT_SIZE - 1)}).grid(sticky="w", columnspan=2, pady=(2, 10))
         picks = {}
         for code, tool in agents.TOOLS.items():
             on, have = agents.connected(code), agents.installed(code)
@@ -338,13 +247,13 @@ class Clawd:
             if on or have:
                 tk.Label(w, text="已接上" if on else "检测到了", **{**text, "fg": "#4E8F5B"}).grid(row=row, column=1, sticky="e")
             else:
-                tk.Button(w, text="没检测到，手动指定…", relief="flat", bg=CREAM, fg=BODY, font=(font[0], 9), cursor="hand2",
+                tk.Button(w, text="没检测到，手动指定…", relief="flat", bg=CREAM, fg=BODY, font=(FONT, FONT_SIZE - 1), cursor="hand2",
                           command=lambda code=code: self.pick_place(code)).grid(row=row, column=1, sticky="e")
         bar = tk.Frame(w, bg=CREAM)
         bar.grid(columnspan=2, sticky="e", pady=(14, 0))
-        tk.Button(bar, text="以后再说", font=font, relief="flat", bg="#EFE4D8", padx=14, pady=4,
+        tk.Button(bar, text="以后再说", font=font, **button_style(False), padx=14, pady=4,
                   command=w.destroy).pack(side="left", padx=8)
-        tk.Button(bar, text="一键接上", font=font, relief="flat", bg=BODY, fg="white", padx=18, pady=4,
+        tk.Button(bar, text="一键接上", font=font, **button_style(True), padx=18, pady=4,
                   command=lambda: self.apply_panel({c: v.get() for c, v in picks.items()})).pack(side="left")
         w.update_idletasks()
         l, t, r, b = work_area()
@@ -392,8 +301,8 @@ class Clawd:
     def toggle_boot(self):
         try:
             self.say("好，开机就来陪你" if autostart(self.boot.get()) else "好，开机不自己出来了", 3000)
-        except OSError:
-            self.say("没改成，系统不让我写", 3000)
+        except OSError as e:
+            self.say(str(e) if e.errno is None else "没改成，系统不让我写", 4000)
 
     # ---------- 换装、表演、说话 ----------
     def wear(self, hat, glasses, extra):
@@ -720,7 +629,7 @@ class Clawd:
         b = self.bubble = tk.Toplevel(self.root)
         b.overrideredirect(True)
         b.attributes("-topmost", True)
-        tk.Label(b, text=text, justify="left", font=("Microsoft YaHei UI", 11), bg=CREAM, fg="#3D2B24",
+        tk.Label(b, text=text, justify="left", font=(FONT, FONT_SIZE + 1), bg=CREAM, fg="#3D2B24",
                  padx=10, pady=5, highlightthickness=2, highlightbackground=BODY).pack()
         b.update_idletasks()
         self.place_bubble()
@@ -870,7 +779,7 @@ class Clawd:
         if asleep:
             for i in range(t // 20 % 4):
                 self.cv.create_text((12 + i * 1.8) * self.px, (7 - i * 2) * self.px, text="z", fill=CREAM if self.outfit["hat"].get() else BODY,
-                                    font=("Consolas", -int(self.px * (2 + i * 0.6)), "bold"))
+                                    font=(MONO, -int(self.px * (2 + i * 0.6)), "bold"))
 
     def note(self, x, y, color):
         """一个小音符。"""
@@ -1060,7 +969,6 @@ class Clawd:
 
 
 if __name__ == "__main__":
-    # 只允许开一只
-    mutex = kernel32.CreateMutexW(None, False, "ClawdDesktopPet")
-    if kernel32.GetLastError() != 183:
+    lock = only_one()
+    if lock:
         Clawd().root.mainloop()

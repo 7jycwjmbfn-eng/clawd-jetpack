@@ -1,0 +1,46 @@
+name: Mac
+on:
+  push:
+    branches: [macos]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, macos-15-intel]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python3 -m unittest discover tests
+      - name: 真实桌面检查
+        if: always()
+        run: python3 tests/live_check.py shots
+      - name: 打包
+        if: always()
+        run: |
+          python3 -m pip install -q pyinstaller pillow
+          bash tools/build_mac.sh
+      - name: 测打包版的钩子
+        if: always()
+        run: CLAWD_TEST_EXE="dist/Clawd Jetpack.app/Contents/MacOS/Clawd Jetpack" python3 -m unittest discover tests
+      - name: 打开打包好的程序
+        if: always()
+        run: |
+          open "dist/Clawd Jetpack.app"; sleep 12
+          pgrep -fl "Clawd Jetpack"
+          screencapture -x shots/app.png; ls ~/.clawd
+          pkill -f "Clawd Jetpack"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ${{ matrix.os }}
+          path: |
+            shots
+            dist/*.zip

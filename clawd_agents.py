@@ -7,6 +7,7 @@ import ctypes
 import json
 import os
 import re
+import shlex
 import shutil
 import sys
 import tomllib
@@ -15,6 +16,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 USER = os.environ.get("CLAWD_TEST_USER") or os.path.expanduser("~")
 HOME = os.environ.get("CLAWD_HOME") or os.path.join(USER, ".clawd")
 MARK = "clawd_hook"                     # 靠命令里的这个名字认出自己的条目
+WINDOWS = sys.platform == "win32"
 FROZEN = getattr(sys, "frozen", False)  # 打包成 exe 后运行
 HOOK = os.path.join(HOME, "hook") if FROZEN else os.path.join(HOME, "clawd_hook.py")
 DSH_PLUGIN = os.path.join(HOME, "clawd_hook_dsh.mjs")
@@ -29,7 +31,9 @@ def at(*parts, env=None):
 
 
 def plain(path):
-    """命令里不加引号，所以路径不能有空格；有的话换成 Windows 短路径。"""
+    """Windows 的命令里不加引号，所以路径不能有空格；有的话换成短路径。"""
+    if not WINDOWS:
+        return path                      # 由 command() 按 shell 规则加引号
     if " " in path:
         folder, name = os.path.split(path)   # 文件名要原样留着，靠它认出自己的条目
         buf = ctypes.create_unicode_buffer(1024)
@@ -48,20 +52,33 @@ def python(windowed):
 
 
 def argv(tool, event, windowed=False):
+    if FROZEN and not WINDOWS:
+        return [os.path.join(HOOK, "clawd_hook"), tool, event]
     if FROZEN:
         return [plain(os.path.join(HOOK, "clawd_hookw.exe" if windowed else "clawd_hook.exe")), tool, event]
     return [python(windowed), plain(HOOK), tool, event]
 
 
 def command(tool, event, windowed=False):
-    return " ".join(argv(tool, event, windowed))
+    parts = argv(tool, event, windowed)
+    return " ".join(parts) if WINDOWS else shlex.join(parts)
 
 
 def install_hook():
     """把钩子程序放到用户目录，桌宠挪了位置或删掉也不会让工具报错。"""
     os.makedirs(HOME, exist_ok=True)
-    if FROZEN:
+    if FROZEN and WINDOWS:
         shutil.copytree(os.path.join(os.path.dirname(sys.executable), "hook"), HOOK, dirs_exist_ok=True)
+    elif FROZEN:                         # Mac 上不能原地覆盖已签名的程序，整个文件夹换掉
+        new, old = HOOK + ".new", HOOK + ".old"
+        shutil.rmtree(new, ignore_errors=True)
+        shutil.rmtree(old, ignore_errors=True)
+        contents = os.path.dirname(os.path.dirname(sys.executable))
+        shutil.copytree(os.path.join(contents, "Resources", "hook"), new, symlinks=True)
+        if os.path.exists(HOOK):
+            os.rename(HOOK, old)
+        os.rename(new, HOOK)
+        shutil.rmtree(old, ignore_errors=True)
     else:
         shutil.copyfile(os.path.join(HERE, "clawd_hook.py"), HOOK)
     shutil.copyfile(os.path.join(HERE, "clawd_hook_dsh.mjs"), DSH_PLUGIN)

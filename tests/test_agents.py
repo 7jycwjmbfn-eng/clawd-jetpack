@@ -149,6 +149,8 @@ import(pathToFileURL(process.argv[2])).then(({ apply }) => {
         args = {"bash": [BASH, "-c", cmd], "powershell": ["powershell", "-NoProfile", "-Command", cmd],
                 "pipe": ["powershell", "-NoProfile", "-Command", f"$input | {cmd}"],
                 "cmd": f'cmd /d /s /c "{cmd}"', None: cmd}[SHELL[tool]]
+        if not agents.WINDOWS and SHELL[tool]:
+            args = ["/bin/sh", "-c", cmd]
         r = subprocess.run(args, input=json.dumps(payload, ensure_ascii=False).encode(), capture_output=True)
         self.assertEqual((r.returncode, r.stderr), (0, b""), (tool, event))
         self.assertEqual(r.stdout.strip(), b"{}" if tool in ("gemini", "antigravity", "cursor") else b"")
