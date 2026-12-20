@@ -21,7 +21,8 @@ jobs:
       - run: python3 -m unittest discover tests
       - name: 真实桌面检查
         if: always()
-        run: python3 tests/live_check.py shots
+        timeout-minutes: 3
+        run: python3 -u tests/live_check.py shots
       - name: 打包
         if: always()
         run: |

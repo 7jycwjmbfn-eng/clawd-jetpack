@@ -6,7 +6,6 @@ import os
 import subprocess
 import sys
 import tempfile
-import threading
 import time
 import tkinter as tk
 import traceback
@@ -171,18 +170,23 @@ try:
             pump(0.1)
         pump(0.5)
         check("Control 加点击能收到", "menu" in seen, seen)
-        CG.CGEventCreateKeyboardEvent.restype = c_void_p
-        CG.CGEventCreateKeyboardEvent.argtypes = [c_void_p, ctypes.c_uint16, ctypes.c_bool]
-
-        def look():                          # 菜单弹着的时候主循环停着，另开线程截图再按 Esc
-            time.sleep(1.5)
-            subprocess.run(["screencapture", "-x", os.path.join(OUT, "8-menu.png")])
-            for down in (True, False):
-                CG.CGEventPost(0, CG.CGEventCreateKeyboardEvent(None, 53, down))
-        threading.Thread(target=look, daemon=True).start()
+        # 菜单弹着的时候主循环停着，另开进程截图，再点一下空白处关掉
+        closer = subprocess.Popen([sys.executable, "-c", """
+import ctypes, subprocess, sys, time
+class P(ctypes.Structure): _fields_ = [("x", ctypes.c_double), ("y", ctypes.c_double)]
+CG = ctypes.CDLL("/System/Library/Frameworks/ApplicationServices.framework/ApplicationServices")
+CG.CGEventCreateMouseEvent.restype = ctypes.c_void_p
+CG.CGEventCreateMouseEvent.argtypes = [ctypes.c_void_p, ctypes.c_uint32, P, ctypes.c_uint32]
+CG.CGEventPost.argtypes = [ctypes.c_uint32, ctypes.c_void_p]
+time.sleep(2)
+subprocess.run(["screencapture", "-x", sys.argv[1]])
+for k in (5, 1, 2):
+    CG.CGEventPost(0, CG.CGEventCreateMouseEvent(None, k, P(200, 120), 0)); time.sleep(.2)
+""", os.path.join(OUT, "8-menu.png")])
         c.menu.tk_popup = post
         c.popup(Event(x_root=int(x), y_root=int(y)))
         pump(0.5)
+        closer.wait()
         check("菜单关掉后还活着", True)
     for k in m.TRICKS:
         c.mode = None
