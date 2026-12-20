@@ -37,9 +37,10 @@
 | Cursor | 重启 | 模拟事件；看不到"等你批准" |
 | Kimi Code | 不用 | 模拟事件 |
 | ZCode（智谱 GLM） | 重启 | 模拟事件 |
+| DeepSeek Harness | 重启 | 真软件（0.2.2-rc.5 命令行）加模拟模型，全流程通过；桌面版界面待验证 |
 
 - 在 Claude Code 里使用 GLM、DeepSeek、Kimi 等模型，接上 Claude Code 就能识别。
-- DeepSeek Harness 还不支持，计划通过它官方的 Claude Code 钩子桥接来做。
+- DeepSeek Harness 不走钩子，用的是一个小插件 [clawd_hook_dsh.mjs](clawd_hook_dsh.mjs)。会接上桌面版、网页版等 profile（一次性的 headless 任务除外），不需要联网装包。
 - "模拟事件"是指按官方文档的格式测过，还没在真软件里跑。欢迎试用后提 issue 告诉我们结果。
 
 | 状态 | 反应 |

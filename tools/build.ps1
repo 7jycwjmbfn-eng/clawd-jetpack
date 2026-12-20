@@ -7,7 +7,7 @@ $common = "--noconfirm", "--clean", "--log-level", "ERROR", "--specpath", "build
 # 钩子单独打包：体积小、启动快。一份带控制台，一份不带
 python -m PyInstaller @common --onedir --console --name clawd_hook --distpath build\h1 clawd_hook.py
 python -m PyInstaller @common --onedir --windowed --name clawd_hookw --distpath build\h2 clawd_hook.py
-python -m PyInstaller @common --onedir --windowed --name clawd-jetpack --icon "$PWD\build-icon.ico" --distpath dist clawd.pyw
+python -m PyInstaller @common --onedir --windowed --name clawd-jetpack --icon "$PWD\build-icon.ico" --add-data "$PWD\clawd_hook_dsh.mjs;." --distpath dist clawd.pyw
 if ($LASTEXITCODE) { throw "打包失败" }
 $out = "dist\clawd-jetpack"
 Copy-Item -Recurse build\h1\clawd_hook "$out\hook"

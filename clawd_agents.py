@@ -17,6 +17,7 @@ HOME = os.environ.get("CLAWD_HOME") or os.path.join(USER, ".clawd")
 MARK = "clawd_hook"                     # 靠命令里的这个名字认出自己的条目
 FROZEN = getattr(sys, "frozen", False)  # 打包成 exe 后运行
 HOOK = os.path.join(HOME, "hook") if FROZEN else os.path.join(HOME, "clawd_hook.py")
+DSH_PLUGIN = os.path.join(HOME, "clawd_hook_dsh.mjs")
 PLACES = os.path.join(HOME, "places.json")   # 用户手动指定的配置位置
 BEGIN, END = "# >>> clawd 桌宠，自动生成 >>>", "# <<< clawd 桌宠 <<<"
 
@@ -63,6 +64,7 @@ def install_hook():
         shutil.copytree(os.path.join(os.path.dirname(sys.executable), "hook"), HOOK, dirs_exist_ok=True)
     else:
         shutil.copyfile(os.path.join(HERE, "clawd_hook.py"), HOOK)
+    shutil.copyfile(os.path.join(HERE, "clawd_hook_dsh.mjs"), DSH_PLUGIN)
 
 
 # ---------- 读写配置 ----------
@@ -193,6 +195,49 @@ def edit_kimi(path, on):
     store(path, text)
 
 
+def dsh_files(path):
+    """DeepSeek Harness 的每个 profile（桌面版、网页版等）各有一份补丁文件，都要接。"""
+    root = os.path.dirname(os.path.dirname(path))
+    files = [path] if os.path.exists(path) else []
+    if os.path.basename(root) == "profiles" and os.path.isdir(root):
+        files = [f for d in sorted(os.listdir(root)) if d != "headless"
+                 and os.path.exists(f := os.path.join(root, d, "cordis.patch.yml"))]
+    return files
+
+
+def dsh_text(text, on):
+    """YAML 补丁文件是一个列表。按顶格的 "- " 切成条目，只增删自己那一条。"""
+    parts = re.split(r"(?m)^(?=- )", text)
+    mine = [p for p in parts if MARK in p]
+    if any(len(re.findall(r"(?m)^\s+(?:- )?name:", p)) != 1 for p in mine):
+        raise ValueError("和别的插件混在同一条里了")
+    text = "".join(p for p in parts if MARK not in p)
+    empty = not re.sub(r"(?m)^\s*#.*$", "", text).replace("[]", "").strip()
+    if on:
+        if not empty and not re.search(r"(?m)^- ", text):
+            raise ValueError("配置格式不认识")
+        if empty:
+            text = re.sub(r"(?m)^\[\]\s*$", "", text)
+        text = text.rstrip("\n") + "\n" if text.strip() else ""
+        place = DSH_PLUGIN.replace("\\", "/").replace("'", "''")
+        return text + f"- insert:\n    - id: clawd\n      name: '{place}'\n"
+    if mine and empty:
+        text = text.rstrip("\n") + "\n[]\n" if text.strip() else "[]\n"
+    return text
+
+
+def edit_dsh(path, on):
+    files = dsh_files(path)
+    if not files:
+        raise FileNotFoundError("没找到 profile")
+    new = []
+    for f in files:                      # 全部算好再写，避免改一半
+        with open(f, encoding="utf-8-sig", newline="") as fh:
+            new.append((f, dsh_text(fh.read().replace("\r\n", "\n"), on)))
+    for f, text in new:
+        store(f, text)
+
+
 CLAUDE_EVENTS = ["SessionStart", "UserPromptSubmit", "PreToolUse", "PostToolUse", "PostToolUseFailure",
                  "PermissionRequest", "PreCompact", "PostCompact", "Stop", "SubagentStart", "SubagentStop", "SessionEnd"]
 CODEX_EVENTS = [e for e in CLAUDE_EVENTS if e != "PostToolUseFailure"] + ["Interrupt"]
@@ -234,6 +279,10 @@ TOOLS = {
         "events": ["SessionStart", "UserPromptSubmit", "PreToolUse", "PostToolUse", "PostToolUseFailure",
                    "PermissionRequest", "Stop"],
         "edit": edit_zcode, "note": "重启 ZCode 生效"},
+    "dsh": {
+        "name": "DeepSeek Harness", "path": at(".dsh", "profiles", "desktop", "cordis.patch.yml", env="DSH_HOME"),
+        "found": [at(".dsh", "profiles", env="DSH_HOME")], "events": [],
+        "edit": edit_dsh, "files": dsh_files, "note": "重启 DeepSeek Harness 生效"},
 }
 
 
@@ -265,11 +314,15 @@ def installed(tool):
 
 
 def connected(tool):
-    try:
-        with open(TOOLS[tool]["path"], encoding="utf-8-sig") as f:
-            return MARK in f.read()
-    except (OSError, ValueError):
-        return False
+    files = TOOLS[tool].get("files", lambda path: [path])
+    for path in files(TOOLS[tool]["path"]):
+        try:
+            with open(path, encoding="utf-8-sig") as f:
+                if MARK in f.read():
+                    return True
+        except (OSError, ValueError):
+            pass
+    return False
 
 
 def connect(tool, on):

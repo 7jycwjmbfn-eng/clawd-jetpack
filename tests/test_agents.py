@@ -43,8 +43,13 @@ SHELL = {"claude": "bash", "codex": "powershell", "gemini": "powershell", "antig
 BASH = shutil.which("bash", path=r"C:\Program Files\Git\bin") or "bash"
 
 
+DSH = "# 我的注释\n- id: ui-chat\n  config:\n    transcriptView: standard\n"
+
+
 def read(path):
     with open(path, "rb") as f:
+        if path.endswith(".yml"):
+            return f.read().decode("utf-8")
         return tomllib.load(f) if path.endswith(".toml") else json.loads(f.read())
 
 
@@ -68,7 +73,52 @@ class Agents(unittest.TestCase):
         os.makedirs(os.path.dirname(path), exist_ok=True)
         with open(path, "w", encoding="utf-8", newline="\n") as f:
             f.write(KIMI)
+        for profile, text in (("desktop", DSH), ("web", "# 空的\n[]\n")):
+            path = os.path.join(TEMP, ".dsh", "profiles", profile, "cordis.patch.yml")
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "w", encoding="utf-8", newline="\n") as f:
+                f.write(text)
         shutil.rmtree(clawd.SESSIONS, ignore_errors=True)
+
+    def test_dsh_profiles(self):
+        files = agents.dsh_files(agents.TOOLS["dsh"]["path"])
+        self.assertEqual(len(files), 2)
+        before = [read(f) for f in files]
+        agents.connect("dsh", True)
+        for f in files:
+            self.assertEqual(read(f).count("- id: clawd\n"), 1)
+            self.assertNotIn("[]", read(f))
+        self.assertTrue(os.path.exists(agents.DSH_PLUGIN))
+        agents.connect("dsh", False)
+        self.assertEqual([read(f) for f in files], before)
+        with self.assertRaises(ValueError):            # 和别人的插件写在同一条里，不动
+            agents.dsh_text("- insert:\n    - id: a\n      name: x\n    - id: clawd\n      name: clawd_hook_dsh.mjs\n", False)
+
+    @unittest.skipUnless(shutil.which("node"), "需要 node")
+    def test_dsh_plugin(self):
+        script = """
+const fs = require('fs'), path = require('path'), { pathToFileURL } = require('url')
+import(pathToFileURL(process.argv[2])).then(({ apply }) => {
+  const on = {}, out = [], dir = path.join(process.env.CLAWD_HOME, 'sessions')
+  apply({ on: (name, fn) => { on[name] = fn } })
+  const s = { id: 'a1', header: { cwd: 'C:\\\\w\\\\项目' } }
+  const kid = { id: 'k', header: { origin: 'subagent', parentSession: 'a1' } }
+  const fire = (who, type, data = {}) => { on['session/event'](who, { type, data })
+    out.push(fs.readdirSync(dir).map((f) => JSON.parse(fs.readFileSync(path.join(dir, f))).state || 'sub').sort().join('+')) }
+  fire(s, 'turn/start'); fire(s, 'tool/call', { name: 'pwsh' }); fire(kid, 'turn/start'); fire(kid, 'approval/asked')
+  fire(s, 'approval/decided'); fire(kid, 'turn/end', { reason: { kind: 'completed' } })
+  fire(s, 'tool/call', { name: 'ask_user_question' }); fire(s, 'tool/result', { message: { isError: true } })
+  fire(s, 'turn/end', { reason: { kind: 'aborted' } }); fire(s, 'turn/end', { reason: { kind: 'completed' } })
+  fire(s, 'step/start'); on['session/event'](null, null); on['session/disposed'](s)
+  console.log(out.join(' ') + ' left=' + fs.readdirSync(dir).length)
+})"""
+        path = os.path.join(TEMP, "check.cjs")
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(script)
+        r = subprocess.run([shutil.which("node"), path, os.path.join(ROOT, "clawd_hook_dsh.mjs")], capture_output=True, text=True,
+                           encoding="utf-8")
+        self.assertEqual(r.stdout.strip(), "think work sub+work alert+sub sub+work work alert error idle done done left=0",
+                         r.stderr)
 
     def test_round_trip(self):
         for tool, info in agents.TOOLS.items():

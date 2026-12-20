@@ -25,9 +25,9 @@ The app is unsigned, so Windows may show a warning. To run from source instead, 
 
 ## Supported tools
 
-Claude Code, Codex, Gemini CLI, Antigravity, Cursor, Kimi Code and ZCode.
+Claude Code, Codex, Gemini CLI, Antigravity, Cursor, Kimi Code, ZCode and DeepSeek Harness.
 
-Each was tested with simulated events built from its official docs. Only Claude Code has also been tried in a real session, which covered session start, thinking and session end. Reports from real use are welcome. DeepSeek Harness is not supported yet.
+The hook-based tools were tested with simulated events built from its official docs. Of these, only Claude Code has also been tried in a real session, which covered session start, thinking and session end. DeepSeek Harness was tested with the real 0.2.2-rc.5 command line against a mock model; its desktop window has not been checked yet. Reports from real use are welcome.
 
 - Codex: approve the hooks with `/hooks` after connecting.
 - Cursor: approval prompts are not detected.
