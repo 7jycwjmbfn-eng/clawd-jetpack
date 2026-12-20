@@ -1,0 +1,1066 @@
+"""Clawd Jetpack 桌面宠物。双击运行；左键点它会跳，按住可拖动，右键出菜单。只用标准库。
+拖到窗口上松手，它会背火箭跳上窗口顶边；在空中松手就撑伞落下；往上甩一把就发射。
+
+右键「连接 AI 工具」后，它会跟着 Claude Code、Codex、Kimi 等工具的状态做动作。
+状态联动、眼睛跟随、闲置睡觉的思路参考了 github.com/rullerzhou-afk/clawd-on-desk，
+代码和画面均为自行编写。Clawd 形象属于 Anthropic，本程序是非官方的自用小玩具。
+"""
+import ctypes
+import json
+import math
+import os
+import random
+import sys
+import time
+import tkinter as tk
+import winreg
+from ctypes import wintypes
+from tkinter import filedialog
+
+import clawd_agents as agents
+from clawd_wardrobe import EXTRAS, GLASSES, HATS, SAY, SETS, SLOTS, TRICKS
+
+KEY = "#010203"      # 透明色
+BODY = "#D97757"
+EYE = "#1A1A1A"
+HEART = "#E8456B"
+CREAM = "#FFF8F0"
+COLS, ROWS = 18, 22  # 画布格数，上方留给降落伞、道具，脚下留给火箭尾焰
+GROUND = 17          # 脚底所在行
+FPS = 30
+SLEEP_AFTER = 60     # 键鼠多少秒没动就睡觉
+
+HOME = agents.HOME
+SESSIONS = os.path.join(HOME, "sessions")
+CONFIG = os.path.join(HOME, "config.json")
+
+user32 = ctypes.windll.user32
+kernel32 = ctypes.windll.kernel32
+try:
+    ctypes.windll.shcore.SetProcessDpiAwareness(1)
+except (AttributeError, OSError):
+    pass
+
+
+class LastInput(ctypes.Structure):
+    _fields_ = [("cbSize", wintypes.UINT), ("dwTime", wintypes.DWORD)]
+
+
+def away_seconds():
+    """键盘鼠标已经多久没动。"""
+    info = LastInput(ctypes.sizeof(LastInput), 0)
+    user32.GetLastInputInfo(ctypes.byref(info))
+    return ((kernel32.GetTickCount() - info.dwTime) & 0xFFFFFFFF) / 1000
+
+
+def work_area():
+    """主屏去掉任务栏后的区域。"""
+    r = wintypes.RECT()
+    user32.SystemParametersInfoW(0x30, 0, ctypes.byref(r), 0)
+    return r.left, r.top, r.right, r.bottom
+
+
+def fullscreen():
+    """正在全屏打游戏、看视频或放幻灯片。"""
+    state = ctypes.c_int()
+    ctypes.windll.shell32.SHQueryUserNotificationState(ctypes.byref(state))
+    return state.value in (2, 3, 4)
+
+
+RUN_KEY, RUN_NAME = r"Software\Microsoft\Windows\CurrentVersion\Run", "ClawdJetpack"
+
+
+def autostart(on=None):
+    """不传参数是查询，传 True / False 是打开或关闭开机自启。"""
+    with winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, RUN_KEY, 0, winreg.KEY_READ | winreg.KEY_WRITE) as k:
+        if on:
+            me = f'"{sys.executable}"'
+            if not agents.FROZEN:
+                me = f'"{agents.python(True)}" "{os.path.abspath(__file__)}"'
+            winreg.SetValueEx(k, RUN_NAME, 0, winreg.REG_SZ, me)
+        try:
+            if on is False:
+                winreg.DeleteValue(k, RUN_NAME)
+            return bool(winreg.QueryValueEx(k, RUN_NAME)[0])
+        except FileNotFoundError:
+            return False
+
+
+def read_json(path):
+    with open(path, encoding="utf-8-sig") as f:
+        return json.load(f)
+
+
+# ---------- 找能站的窗口 ----------
+dwm = ctypes.WinDLL("dwmapi")
+win = ctypes.WinDLL("user32")
+ENUM = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+win.EnumWindows.argtypes = [ENUM, wintypes.LPARAM]
+for fn in (win.IsWindowVisible, win.IsIconic, win.GetWindowTextLengthW):
+    fn.argtypes = [wintypes.HWND]
+win.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+win.GetClassNameW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+dwm.DwmGetWindowAttribute.argtypes = [wintypes.HWND, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD]
+
+
+def window_rect(hwnd):
+    """窗口看得见的边框；窗口关了、最小化或隐藏时返回 None。"""
+    if not win.IsWindowVisible(hwnd) or win.IsIconic(hwnd):
+        return None
+    cloaked, r = wintypes.DWORD(), wintypes.RECT()
+    dwm.DwmGetWindowAttribute(hwnd, 14, ctypes.byref(cloaked), 4)
+    if cloaked.value or dwm.DwmGetWindowAttribute(hwnd, 9, ctypes.byref(r), ctypes.sizeof(r)):
+        return None
+    return r.left, r.top, r.right, r.bottom
+
+
+def list_windows():
+    """从最前到最后列出普通窗口：[(句柄, 边框)]。只看位置，不读标题和内容。"""
+    found = []
+
+    def visit(hwnd, _):
+        pid, cls = wintypes.DWORD(), ctypes.create_unicode_buffer(64)
+        win.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        if pid.value != os.getpid() and win.GetWindowTextLengthW(hwnd):
+            win.GetClassNameW(hwnd, cls, 64)
+            rect = window_rect(hwnd)
+            if rect and cls.value not in ("Progman", "WorkerW") and rect[2] - rect[0] > 150 and rect[3] - rect[1] > 60:
+                found.append((hwnd, rect))
+        return True
+
+    win.EnumWindows(ENUM(visit), 0)
+    return found
+
+
+# ---------- AI 工具的状态 ----------
+def read_agents():
+    """汇总所有会话，返回 (当前状态, 需要播报的会话列表)。"""
+    now, states, news, subs = time.time(), [], [], 0
+    try:
+        files = os.listdir(SESSIONS)
+    except OSError:
+        return None, []
+    for f in files:
+        path = os.path.join(SESSIONS, f)
+        try:
+            age = now - os.path.getmtime(path)
+            if age > 86400:
+                os.remove(path)
+            elif f.endswith(".sub"):
+                subs += age < 1800
+            elif f.endswith(".json"):
+                d = read_json(path)
+                s, age = d["state"], now - d["ts"]
+                if s in ("done", "alert", "fail") and age < 5:
+                    news.append((f, d["ts"], s, d.get("tool", ""), d.get("name", "")))
+                # 过期处理：报错和批准之后没有专门的事件，按时间回到干活
+                if s == "error" and age > 4 or s == "alert" and age > 60:
+                    s = "work"
+                limit = {"done": 5, "fail": 5, "idle": 0, "think": 600, "sweep": 120}.get(s, 1800)
+                if age < limit:
+                    states.append("error" if s == "fail" else s)
+        except (OSError, ValueError, KeyError, TypeError):
+            continue
+    for s in ("alert", "error", "done", "sweep"):
+        if s in states:
+            return s, news
+    if states and (subs or states.count("work") > 1):
+        return "juggle", news
+    return next((s for s in ("work", "think") if s in states), None), news
+
+
+class Clawd:
+    def __init__(self):
+        self.root = root = tk.Tk()
+        root.title("Clawd")
+        root.overrideredirect(True)
+        root.attributes("-topmost", True)
+        root.attributes("-transparentcolor", KEY)
+        self.cv = tk.Canvas(root, bg=KEY, highlightthickness=0, cursor="hand2")
+        self.cv.pack()
+
+        try:
+            cfg = read_json(CONFIG)
+        except (OSError, ValueError):
+            cfg = {}
+        self.px = cfg.get("size") if cfg.get("size") in (4, 7, 11) else 7
+        self.state, self.left = "idle", 60   # 自己的动作和剩余帧数
+        self.agent = None                    # AI 工具的状态，优先于自己的动作
+        self.told = set()
+        self.napping = False                 # 因为没人动键鼠而睡着
+        self.t = 0
+        self.dir = 1
+        self.vy = 0.0
+        self.mode = None     # None 站着 / air 小跳或下坠 / jet 火箭 / chute 降落伞
+        self.mt = 0          # 当前 mode 已过的帧数
+        self.perch = None    # 站着的窗口 (句柄, 边框)，None 表示站在任务栏上
+        self.goal = None     # 火箭目标 (句柄, 落点中心离窗口左边多远)
+        self.apex = 0        # 没有目标窗口时飞到多高
+        self.skip = None     # 跳伞时要略过的窗口
+        self.lost = 0
+        self.clicks = []     # 最近几次点击的时间，连点会晕
+        self.next_chat = time.time() + random.uniform(60, 180)
+        self.quiet = tk.BooleanVar(value=bool(cfg.get("quiet")))
+        worn = cfg.get("outfit") if isinstance(cfg.get("outfit"), dict) else {}
+        self.outfit = {key: tk.StringVar(value=worn.get(key) if worn.get(key) in items else "")
+                       for _, key, items in SLOTS}
+        self.trail = []      # 拖动轨迹，用来判断是不是往上甩
+        self.love = 0
+        self.grab = None
+        self.moved = False
+        self.lazy = tk.BooleanVar(value=bool(cfg.get("lazy")))
+        self.size = tk.IntVar(value=self.px)
+        self.links = {code: tk.BooleanVar() for code in agents.TOOLS}
+        agents.refresh_hook()
+        self.seen = cfg.get("seen") if isinstance(cfg.get("seen"), list) else None   # 已经问过要不要接的工具
+        self.panel = None
+        self.hidden = False
+        self.boot = tk.BooleanVar()
+        self.bubble = None
+        self.bubble_job = None
+
+        l, _, r, b = work_area()
+        self.resize()
+        x = cfg.get("x")
+        self.x = float(x if isinstance(x, (int, float)) else random.randint(l, max(l, r - self.w)))
+        self.y = float(b - self.foot)
+
+        self.cv.bind("<ButtonPress-1>", self.press)
+        self.cv.bind("<B1-Motion>", self.drag)
+        self.cv.bind("<ButtonRelease-1>", self.release)
+        self.cv.bind("<Button-3>", self.popup)
+
+        m = self.menu = tk.Menu(root, tearoff=0)
+        dress = tk.Menu(m, tearoff=0)
+        sets = tk.Menu(dress, tearoff=0)
+        for name, parts in SETS.items():
+            sets.add_command(label=name, command=lambda parts=parts: self.wear(*parts))
+        dress.add_cascade(label="套装", menu=sets)
+        for title, key, items in SLOTS:
+            sub = tk.Menu(dress, tearoff=0)
+            for name in ("", *items):
+                sub.add_radiobutton(label=name or "不戴", value=name, variable=self.outfit[key], command=self.dressed)
+            dress.add_cascade(label=title, menu=sub)
+        dress.add_separator()
+        dress.add_command(label="随机搭配", command=self.wear_random)
+        dress.add_command(label="全脱掉", command=lambda: self.wear("", "", ""))
+        m.add_cascade(label="换装", menu=dress)
+        show = tk.Menu(m, tearoff=0)
+        show.add_command(label="挥挥手", command=lambda: self.act("wave", 75))
+        for code, (name, _) in TRICKS.items():
+            show.add_command(label=name, command=lambda code=code: self.perform(code, True))
+        m.add_cascade(label="表演", menu=show)
+        m.add_command(label="睡觉", command=lambda: self.act("sleep", 900))
+        m.add_command(label="背火箭飞上去", command=self.fly_up)
+        m.add_command(label="跳伞下来", command=self.bail)
+        m.add_checkbutton(label="待在原地", variable=self.lazy, command=self.stay)
+        m.add_checkbutton(label="安静点（不主动说话）", variable=self.quiet, command=self.save)
+        sizes = tk.Menu(m, tearoff=0)
+        for name, v in (("小", 4), ("中", 7), ("大", 11)):
+            sizes.add_radiobutton(label=name, value=v, variable=self.size, command=self.set_size)
+        m.add_cascade(label="大小", menu=sizes)
+        m.add_separator()
+        link = self.link_menu = tk.Menu(m, tearoff=0)
+        link.add_command(label="一键识别并接上…", command=self.open_panel)
+        link.add_command(label="全部断开", command=self.unlink_all)
+        link.add_separator()
+        for code, tool in agents.TOOLS.items():
+            link.add_checkbutton(label=tool["name"], variable=self.links[code],
+                                 command=lambda code=code: self.toggle_link(code))
+        m.add_cascade(label="连接 AI 工具", menu=link)
+        m.add_checkbutton(label="开机自动启动", variable=self.boot, command=self.toggle_boot)
+        m.add_separator()
+        m.add_command(label="退出", command=self.quit)
+        root.after(1500, self.greet)
+        self.tick()
+
+    def save(self):
+        try:
+            os.makedirs(HOME, exist_ok=True)
+            with open(CONFIG, "w", encoding="utf-8") as f:
+                json.dump({"size": self.px, "lazy": self.lazy.get(), "quiet": self.quiet.get(), "x": int(self.x),
+                           "seen": self.seen, "outfit": {k: v.get() for k, v in self.outfit.items()}}, f, ensure_ascii=False)
+        except OSError:
+            pass
+
+    def quit(self):
+        self.save()
+        self.root.destroy()
+
+    def toggle_link(self, code):
+        want = self.links[code].get()
+        try:
+            agents.connect(code, want)
+            self.say(f"连上啦，{agents.TOOLS[code]['note']}" if want else "已断开", 4000)
+        except Exception as e:           # 配置读不懂或写不了，都不动原文件
+            self.say(f"没改成，原设置没动（{type(e).__name__}）", 4000)
+        self.check_links()
+
+    def check_links(self):
+        for i, (code, tool) in enumerate(agents.TOOLS.items(), 3):   # 前三项是按钮和分隔线
+            on, have = agents.connected(code), agents.installed(code)
+            self.links[code].set(on)
+            self.link_menu.entryconfig(i, label=tool["name"] + ("" if have or on else "（没检测到）"),
+                                       state="normal" if have or on else "disabled")
+
+    def greet(self):
+        """第一次打开就弹出接入面板；以后新装了工具，只提醒一句。"""
+        have = [c for c in agents.TOOLS if agents.installed(c)]
+        fresh = [c for c in have if c not in (self.seen or []) and not agents.connected(c)]
+        first, self.seen = self.seen is None, have
+        self.save()
+        if first:
+            self.open_panel()
+        elif fresh:
+            self.say(f"发现 {agents.tool_name(fresh[0])}，右键我可以接上", 5000)
+
+    def open_panel(self):
+        """接入面板：装了的默认勾好，一键全接；也能逐个勾，或手动指定位置。"""
+        if self.panel and self.panel.winfo_exists():
+            self.panel.destroy()
+        w = self.panel = tk.Toplevel(self.root, bg=CREAM, padx=22, pady=16)
+        w.title("Clawd 连接 AI 工具")
+        w.resizable(False, False)
+        w.attributes("-topmost", True)
+        font = ("Microsoft YaHei UI", 10)
+        text = dict(bg=CREAM, fg="#3D2B24", font=font, anchor="w")
+        tk.Label(w, text="让 Clawd 知道 AI 在忙什么", **{**text, "font": (font[0], 13, "bold")}).grid(sticky="w", columnspan=2)
+        tk.Label(w, text="勾上的会接入：在它的配置里加几条钩子，改之前自动备份。\n"
+                         "只在本机记状态和文件夹名，不保存对话内容，也不联网。", justify="left",
+                 **{**text, "fg": "#8A7468", "font": (font[0], 9)}).grid(sticky="w", columnspan=2, pady=(2, 10))
+        picks = {}
+        for code, tool in agents.TOOLS.items():
+            on, have = agents.connected(code), agents.installed(code)
+            v = picks[code] = tk.BooleanVar(value=on or have)
+            row = w.grid_size()[1]
+            tk.Checkbutton(w, text=tool["name"], variable=v, state="normal" if on or have else "disabled",
+                           activebackground=CREAM, selectcolor="white", **text).grid(row=row, column=0, sticky="w")
+            if on or have:
+                tk.Label(w, text="已接上" if on else "检测到了", **{**text, "fg": "#4E8F5B"}).grid(row=row, column=1, sticky="e")
+            else:
+                tk.Button(w, text="没检测到，手动指定…", relief="flat", bg=CREAM, fg=BODY, font=(font[0], 9), cursor="hand2",
+                          command=lambda code=code: self.pick_place(code)).grid(row=row, column=1, sticky="e")
+        bar = tk.Frame(w, bg=CREAM)
+        bar.grid(columnspan=2, sticky="e", pady=(14, 0))
+        tk.Button(bar, text="以后再说", font=font, relief="flat", bg="#EFE4D8", padx=14, pady=4,
+                  command=w.destroy).pack(side="left", padx=8)
+        tk.Button(bar, text="一键接上", font=font, relief="flat", bg=BODY, fg="white", padx=18, pady=4,
+                  command=lambda: self.apply_panel({c: v.get() for c, v in picks.items()})).pack(side="left")
+        w.update_idletasks()
+        l, t, r, b = work_area()
+        w.geometry(f"+{(l + r - w.winfo_reqwidth()) // 2}+{(t + b - w.winfo_reqheight()) // 2}")
+
+    def pick_place(self, code):
+        name = os.path.basename(agents.TOOLS[code]["path"])
+        folder = filedialog.askdirectory(parent=self.panel, title=f"选择 {agents.tool_name(code)} 放 {name} 的文件夹")
+        if folder:
+            agents.set_place(code, folder)
+            self.open_panel()
+
+    def apply_panel(self, picks):
+        """按勾选接上或断开，最后给一份结果。"""
+        done, bad = [], []
+        for code, want in picks.items():
+            if want == agents.connected(code):
+                continue
+            try:
+                agents.connect(code, want)
+                if want:
+                    done.append(code)
+            except Exception as e:       # 某一家失败不影响其他家
+                bad.append(f"{agents.tool_name(code)}：没改成，原设置没动（{type(e).__name__}）")
+        self.panel.destroy()
+        self.hop()
+        self.love = 40
+        if not done and not bad:
+            self.say("好嘞，设置好了", 3000)
+            return
+        lines = [f"{agents.tool_name(c)}：{agents.TOOLS[c]['note']}" for c in done] + bad
+        self.say("接好啦！\n" * bool(done) + "\n".join(lines), 12000)
+
+    def unlink_all(self):
+        if self.panel:
+            self.panel.destroy()
+        for code in agents.TOOLS:
+            try:
+                agents.connect(code, False)
+            except Exception:
+                self.say(f"{agents.tool_name(code)} 没断开，原设置没动", 5000)
+                return
+        self.say("都断开了", 3000)
+
+    def toggle_boot(self):
+        try:
+            self.say("好，开机就来陪你" if autostart(self.boot.get()) else "好，开机不自己出来了", 3000)
+        except OSError:
+            self.say("没改成，系统不让我写", 3000)
+
+    # ---------- 换装、表演、说话 ----------
+    def wear(self, hat, glasses, extra):
+        for key, name in (("hat", hat), ("glasses", glasses), ("extra", extra)):
+            self.outfit[key].set(name)
+        self.dressed()
+
+    def wear_random(self):
+        self.wear(random.choice(list(HATS)), random.choice(["", "", *GLASSES]), random.choice(["", *EXTRAS]))
+
+    def dressed(self):
+        self.save()
+        self.hop(1.2)
+        self.talk(self.outfit["hat"].get() or "click")
+
+    def perform(self, code, asked=False):
+        self.act(code, TRICKS[code][1])
+        if asked or random.random() < 0.4:
+            self.talk(code, asked)
+
+    def talk(self, kind, asked=True):
+        """说一句应景的话；asked 为 False 表示它自己想说，安静模式下就不说。"""
+        if asked or not (self.quiet.get() or self.bubble):
+            self.say(random.choice(SAY[kind]), 2200)
+
+    def chatter(self):
+        """隔几分钟自己嘀咕一句，看时间和打扮说话。"""
+        if time.time() < self.next_chat or self.mode or self.grab or self.agent or self.napping:
+            return
+        self.next_chat = time.time() + random.uniform(150, 420)
+        h = time.localtime().tm_hour
+        now = ("night" if h >= 23 or h < 5 else "morning" if 6 <= h < 10 else "noon" if 11 <= h < 13
+               else "evening" if 18 <= h < 21 else "chat")
+        self.talk(random.choice(["chat", now, self.outfit["hat"].get() or "chat"]), False)
+
+    # ---------- 尺寸与动作 ----------
+    def resize(self):
+        self.w, self.h = COLS * self.px, ROWS * self.px
+        self.foot = GROUND * self.px
+        self.cv.config(width=self.w, height=self.h)
+
+    def set_size(self):
+        foot, mid = self.y + self.foot, self.x + self.w / 2
+        self.px = self.size.get()
+        self.resize()
+        self.x, self.y = mid - self.w / 2, foot - self.foot
+        self.save()
+
+    def stay(self):
+        if self.lazy.get() and self.state == "walk":
+            self.act("idle", 60)
+        self.save()
+
+    def act(self, state, frames):
+        self.state, self.left = state, frames
+        self.napping = False
+
+    def hop(self, power=1.7):
+        if not self.mode and self.grab is None:
+            self.set_mode("air", -power * self.px)
+
+    def choose(self):
+        calm = self.lazy.get()
+        s = random.choices(["idle", "walk", "wave", "fly", "trick"], [5, 0 if calm else 5, 0.7, 0 if calm else 0.6, 1.6])[0]
+        if s == "trick":
+            cowboy = self.outfit["hat"].get() == "牛仔帽"
+            self.perform(random.choice([*TRICKS, *["lasso"] * (6 if cowboy else 0)]))
+            return
+        if s == "fly":
+            self.act("idle", 60)
+            if self.perch:
+                self.bail()
+            elif self.ledges():
+                self.fly_up()
+            return
+        if s == "walk":
+            self.dir = random.choice((-1, 1))
+        self.act(s, random.randint(*{"idle": (60, 150), "walk": (90, 260), "wave": (60, 90)}[s]))
+
+    # ---------- 飞行 ----------
+    def set_mode(self, mode, vy=0.0):
+        self.mode, self.vy, self.mt = mode, vy, 0
+        if mode in ("jet", "chute") and random.random() < 0.6:
+            self.talk(mode, False)
+
+    def spots(self, rect):
+        """在这条顶边上，身体中心能站的范围；站不下返回 None。"""
+        l, t, r, b = work_area()
+        m = self.px * 6
+        lo, hi = max(rect[0] + m, l + self.w / 2), min(rect[2] - m, r - self.w / 2)
+        # 顶边要在屏幕里，并且上面放得下它（最大化的窗口就站不了）
+        return (lo, hi) if lo <= hi and t + self.px * 9 <= rect[1] < b - self.px * 4 else None
+
+    @staticmethod
+    def shown(wins, i, x):
+        """第 i 个窗口的顶边在 x 处没被前面的窗口挡住。"""
+        y = wins[i][1][1]
+        return not any(r[0] <= x < r[2] and r[1] <= y < r[3] for _, r in wins[:i])
+
+    def ledges(self):
+        """所有能站的地方：[(句柄, 顶边高度, 落点 x)]。"""
+        wins, out = list_windows(), []
+        for i, (hwnd, rect) in enumerate(wins):
+            span = self.spots(rect)
+            if span:
+                xs = [x for x in (span[0] + (span[1] - span[0]) * k / 8 for k in range(9)) if self.shown(wins, i, x)]
+                if xs:
+                    out.append((hwnd, rect, xs))
+        return out
+
+    def launch(self, hwnd=None, rect=None, x=None):
+        """发射。给了窗口就落到它顶上，没给就冲上高空再跳伞。"""
+        self.goal = (hwnd, x - rect[0]) if hwnd else None
+        _, top, _, b = work_area()
+        self.apex = min(self.y, top + (b - top) * 0.12)
+        self.perch = self.skip = None
+        self.act("idle", 60)
+        self.set_mode("jet")
+
+    def fly_up(self):
+        """飞上随便一个比现在高的窗口，没有就直冲高空。"""
+        if self.mode or self.grab:
+            return
+        foot = self.y + self.foot
+        up = [w for w in self.ledges() if w[1][1] < foot - self.px * 4]
+        if up:
+            hwnd, rect, xs = random.choice(up)
+            self.launch(hwnd, rect, random.choice(xs))
+        else:
+            self.launch()
+
+    def bail(self):
+        """从窗口上跳伞下去。"""
+        if self.mode or self.grab:
+            return
+        if not self.perch:
+            self.say("我就在地上呀")
+            return
+        self.skip, self.perch = self.perch[0], None
+        self.set_mode("chute", -0.9 * self.px)
+
+    def let_go(self):
+        """拖动后松手：往上甩就发射，松在窗口上就飞上它的顶边，否则跳伞。"""
+        self.perch = self.skip = None
+        cx, foot = self.x + self.w / 2, self.y + self.foot
+        (t0, y0), (t1, y1) = self.trail[0], self.trail[-1]
+        flung = time.time() - t1 < 0.1 and t1 - t0 > 0.02 and (y1 - y0) / (t1 - t0) < -900
+        wins = list_windows()
+        under = next((w for w in wins if w[1][0] <= cx < w[1][2] and w[1][1] < foot - self.px * 5 <= w[1][3]), None)
+        for hwnd, rect, xs in self.ledges():
+            if under and hwnd == under[0]:
+                return self.launch(hwnd, rect, min(xs, key=lambda x: abs(x - cx)))
+        if flung:
+            self.launch()
+            up = [w for w in self.ledges() if w[1][1] < foot - self.px * 4]
+            if up:
+                hwnd, rect, xs = min(up, key=lambda w: min(abs(x - cx) for x in w[2]))
+                self.launch(hwnd, rect, min(xs, key=lambda x: abs(x - cx)))
+            return
+        self.set_mode("chute" if work_area()[3] - foot > self.px * 10 else "air")
+
+    def step_jet(self):
+        if self.mt < 14:                      # 点火，原地抖一抖
+            self.x += (-1, 1)[self.mt % 2] * self.px * 0.2
+            return
+        rect = window_rect(self.goal[0]) if self.goal else None
+        if self.goal and not (rect and self.spots(rect)):
+            self.set_mode("chute")            # 目标窗口没了
+            return
+        target = rect[1] - self.foot - self.px * 4 if rect else self.apex
+        if rect:
+            lo, hi = self.spots(rect)
+            gap = min(max(rect[0] + self.goal[1], lo), hi) - self.w / 2 - self.x
+        else:
+            gap = 0
+        self.vy = max(self.vy - 0.12 * self.px, -2.6 * self.px)
+        rest = self.y - target
+        speed = min(-self.vy, max(rest * 0.18, 0.4 * self.px))
+        self.y = max(target, self.y - speed) if rest > 0 else min(target, self.y + self.px * 2)
+        # 越接近目标高度，横向靠得越快
+        self.x += max(-2.5 * self.px, min(2.5 * self.px, gap * 0.12)) if abs(gap) > 1 else gap
+        if abs(self.y - target) < 1 and abs(gap) <= self.px * 0.5:
+            self.goal = None
+            if rect:
+                self.set_mode("air")
+            else:
+                self.set_mode("chute")
+        elif self.mt > 400:
+            self.set_mode("chute")
+
+    def step_fall(self):
+        before = self.y + self.foot
+        if self.mode == "chute" and self.mt > 10:
+            self.vy += (0.95 * self.px - self.vy) * 0.2       # 开伞后匀速
+            self.x += math.sin(self.mt / 14) * self.px * 0.22
+        else:
+            self.vy += 0.16 * self.px
+        self.y += self.vy
+        foot, cx = self.y + self.foot, self.x + self.w / 2
+        b = work_area()[3]
+        land = None
+        if self.perch:                        # 在窗口上小跳，落回原处
+            land = (self.perch[1][1], self.perch)
+        elif self.vy > 0:
+            wins = list_windows()
+            for i, (hwnd, rect) in enumerate(wins):
+                span = self.spots(rect)
+                if (hwnd != self.skip and span and span[0] <= cx <= span[1]
+                        and before - 1 <= rect[1] <= foot and self.shown(wins, i, cx)):
+                    land = (rect[1], (hwnd, rect))
+                    break
+        if land is None:
+            land = (b, None)
+        if foot >= land[0]:
+            if land[1] and land[1] != self.perch and random.random() < 0.6:
+                self.talk("land", False)
+            self.y, self.perch, self.skip, self.lost = land[0] - self.foot, land[1], None, 0
+            self.set_mode(None)
+
+    def ride(self):
+        """窗口动它也跟着动；窗口关了或被挡住就跳伞。"""
+        if not self.perch:
+            return
+        hwnd, old = self.perch
+        rect = window_rect(hwnd)
+        span = rect and self.spots(rect)
+        if span and self.t % 10 == 0:
+            wins = list_windows()
+            i = next((i for i, w in enumerate(wins) if w[0] == hwnd), None)
+            ok = i is not None and self.shown(wins, i, self.x + self.w / 2)
+            self.lost = 0 if ok else self.lost + 1
+        if not span or self.lost >= 2:
+            self.perch, self.lost = None, 0
+            if self.mode != "air":
+                self.set_mode("chute", -0.5 * self.px)
+            return
+        self.perch = (hwnd, rect)
+        self.x += rect[0] - old[0]
+        self.x = min(max(self.x, span[0] - self.w / 2), span[1] - self.w / 2)
+        if self.mode == "air":
+            self.y += rect[1] - old[1]
+
+    def sense(self):
+        """每秒看几次：Claude Code 在干嘛、人还在不在。"""
+        if fullscreen() != self.hidden:       # 全屏时躲起来，不挡画面
+            self.hidden = not self.hidden
+            self.hush()
+            self.root.withdraw() if self.hidden else self.root.deiconify()
+        self.agent, news = read_agents()
+        for f, ts, s, tool, name in news:
+            if (f, ts) not in self.told:
+                self.told.add((f, ts))
+                name = name if len(name) <= 16 else name[:15] + "…"
+                who = " · ".join(v for v in (agents.tool_name(tool), name) if v)
+                self.say(f"{who} " + {"done": "搞定啦！", "alert": "在等你确认", "fail": "出错停下了"}[s], 5000)
+                self.hop()
+        self.chatter()
+        away = away_seconds()
+        if self.napping and (self.agent or away < 2):
+            self.act("idle", 60)
+            self.hop(1.2)
+            if not self.agent:
+                self.talk("wake", False)
+        elif not self.agent and away > SLEEP_AFTER and self.state != "sleep":
+            self.state, self.napping = "sleep", True
+
+    # ---------- 鼠标 ----------
+    def press(self, e):
+        self.grab, self.moved = (e.x, e.y), False
+        self.start = (e.x_root, e.y_root)
+        self.trail = [(time.time(), e.y_root)]
+
+    def drag(self, e):
+        if self.grab is None:
+            return
+        if abs(e.x_root - self.start[0]) + abs(e.y_root - self.start[1]) > 5:
+            self.moved = True
+        if self.moved:
+            if len(self.trail) == 1 and random.random() < 0.5:
+                self.talk("grab", False)
+            self.perch = self.goal = None
+            self.set_mode(None)
+            now = time.time()
+            self.trail = [p for p in self.trail if now - p[0] < 0.12] + [(now, e.y_root)]
+            self.x, self.y = e.x_root - self.grab[0], e.y_root - self.grab[1]
+
+    def release(self, _):
+        if self.grab is None:
+            return
+        self.grab = None
+        if self.moved:
+            self.let_go()
+            self.save()
+            return
+        now = time.time()
+        self.clicks = [c for c in self.clicks if now - c < 3] + [now]
+        if len(self.clicks) >= 5:
+            self.clicks = []
+            self.act("dizzy", 110)
+            self.talk("poke")
+            return
+        self.act("idle", 60)
+        self.love = 40
+        self.hop()
+        hat = self.outfit["hat"].get()
+        self.talk(hat if hat and random.random() < 0.4 else "click")
+
+    def popup(self, e):
+        self.check_links()
+        try:
+            self.boot.set(autostart())
+        except OSError:
+            pass
+        try:
+            self.menu.tk_popup(e.x_root, e.y_root)
+        finally:
+            self.menu.grab_release()
+
+    # ---------- 气泡 ----------
+    def say(self, text, ms=1800):
+        self.hush()
+        if self.hidden:
+            return
+        b = self.bubble = tk.Toplevel(self.root)
+        b.overrideredirect(True)
+        b.attributes("-topmost", True)
+        tk.Label(b, text=text, justify="left", font=("Microsoft YaHei UI", 11), bg=CREAM, fg="#3D2B24",
+                 padx=10, pady=5, highlightthickness=2, highlightbackground=BODY).pack()
+        b.update_idletasks()
+        self.place_bubble()
+        self.bubble_job = self.root.after(ms, self.hush)
+
+    def hush(self):
+        if self.bubble_job:
+            self.root.after_cancel(self.bubble_job)
+            self.bubble_job = None
+        if self.bubble:
+            self.bubble.destroy()
+            self.bubble = None
+
+    def place_bubble(self):
+        l, _, r, _ = work_area()
+        bw, bh = self.bubble.winfo_reqwidth(), self.bubble.winfo_reqheight()
+        bx = min(max(int(self.x + self.w / 2 - bw / 2), l), r - bw)
+        self.bubble.geometry(f"+{bx}+{int(self.y - bh)}")
+
+    # ---------- 主循环 ----------
+    def tick(self):
+        self.t += 1
+        self.love = max(0, self.love - 1)
+        if self.t % 8 == 0:
+            self.sense()
+        l, top, r, b = work_area()
+        if self.grab is None:
+            self.ride()
+            self.mt += 1
+            if self.mode == "jet":
+                self.step_jet()
+            elif self.mode:
+                self.step_fall()
+            else:
+                self.y = (self.perch[1][1] if self.perch else b) - self.foot
+                if self.agent:
+                    if self.agent in ("done", "alert") and self.t % 45 == 0:
+                        self.hop(0.9)
+                elif not self.napping:
+                    self.left -= 1
+                    if self.left <= 0:
+                        self.choose()
+                    if self.state == "walk" and not self.mode:
+                        lo, hi = l, r - self.w
+                        if self.perch:
+                            lo, hi = (v - self.w / 2 for v in self.spots(self.perch[1]))
+                        self.x += self.dir * self.px * 0.22
+                        if self.x <= lo or self.x >= hi:
+                            self.dir = 1 if self.x <= lo else -1
+                            self.x = min(max(self.x, lo), hi)
+            self.x = min(max(self.x, l), r - self.w)
+        self.draw()
+        self.root.geometry(f"{self.w}x{self.h}+{int(self.x)}+{int(self.y)}")
+        if self.bubble:
+            self.place_bubble()
+        if self.t % 60 == 0:
+            self.root.attributes("-topmost", True)
+        self.root.after(1000 // FPS, self.tick)
+
+    # ---------- 绘制（单位：格） ----------
+    def box(self, x, y, w, h, color):
+        p = self.px
+        self.cv.create_rectangle(round(x * p), round(y * p), round((x + w) * p), round((y + h) * p),
+                                 fill=color, width=0)
+
+    def gaze(self):
+        """眼睛朝鼠标方向偏多少格。"""
+        dx = self.root.winfo_pointerx() - (self.x + self.w / 2)
+        dy = self.root.winfo_pointery() - (self.y + self.h * 0.7)
+        d = math.hypot(dx, dy)
+        return (0, 0) if d < self.w / 2 else (dx / d, dy / d * 0.6)
+
+    def draw(self):
+        self.cv.delete("all")
+        t = self.t
+        held = self.grab is not None and self.moved
+        flying = held or self.mode is not None
+        s = self.agent or self.state
+        asleep = s == "sleep" and not flying
+        walking = s == "walk" and not flying
+
+        leg = 1 if asleep else 2
+        trick = s if s in TRICKS and not flying else None
+        bob = 1 if s in ("idle", "think", "juggle") and not flying and t // 22 % 2 else 0
+        if trick == "dance":
+            bob = t // 7 % 2
+        elif trick == "lift":
+            bob = 0 if t // 18 % 2 else 1
+        elif trick == "stretch":
+            bob = -1
+        top = GROUND - leg - 7 + bob
+
+        if self.mode == "jet" and not held:
+            self.draw_jet(t, top)
+        elif self.mode == "chute" and self.mt > 10 and not held:
+            self.draw_chute(top)
+
+        # 四条腿：走路时交替抬起，拎起来时乱蹬
+        for i, x in enumerate((4, 6, 11, 13)):
+            lift = (walking or held) and (i + t // 5) % 2
+            self.box(x, GROUND - leg - 1, 1, leg + (0 if lift else 1), BODY)
+        if self.outfit["extra"].get() == "披风":
+            sway = math.sin(t / (3 if flying or walking else 12)) * (0.8 if flying or walking else 0.3)
+            self.box(2, top + 1, 14, 5.5, "#8E1F2F")
+            self.box(1.5 + sway, top + 4, 15, GROUND - top - 4.6, "#A82836")
+        self.box(3, top, 12, GROUND - leg - top, BODY)
+
+        # 两只钳子
+        ly = ry = top + 3
+        if self.mode == "jet" and not held:
+            ly = ry = top + 3
+        elif s == "done" or flying:
+            ly = ry = top + (t // 4 % 2)
+        elif s == "wave":
+            ry = top - 1 + (t // 6 % 2) * 2
+        elif s == "alert":
+            ry = top - 1 + t // 4 % 2
+        elif s == "juggle":
+            ly, ry = top + 1 + t // 6 % 2, top + 2 - t // 6 % 2
+        elif s == "think":
+            ry = top + 4
+        elif asleep:
+            ly = ry = top + 4
+        elif trick == "dance":
+            ly, ry = (top - 1, top + 4) if t // 14 % 2 else (top + 4, top - 1)
+        elif trick == "stretch":
+            ly = ry = top - 1
+        elif s == "dizzy":
+            ly, ry = top + 3 + t // 8 % 2, top + 4 - t // 8 % 2
+        if trick in (None, "dance", "stretch") and (s != "work" or flying):
+            self.box(1, ly, 2, 2, BODY)
+            self.box(15, ry, 2, 2, BODY)
+
+        self.draw_eyes(s, t, top, asleep, walking)
+        for _, key, items in SLOTS[::-1]:     # 配饰、眼镜、帽子
+            for x, y, w, h, color in items.get(self.outfit[key].get(), ()):
+                self.box(x, top + y, w, h, color)
+        if trick:
+            self.draw_trick(trick, t, top)
+        if not held and self.mode not in ("jet", "chute"):
+            self.draw_prop(s, t, top, flying)
+
+        if self.love:
+            y = 1 + self.love / 40 * 3
+            for dx, dy, w in ((0, 0, 1), (2, 0, 1), (0, 0.5, 3), (0.5, 1.5, 2), (1, 2, 1)):
+                self.box(14 + dx, y + dy, w, 1, HEART)
+        if asleep:
+            for i in range(t // 20 % 4):
+                self.cv.create_text((12 + i * 1.8) * self.px, (7 - i * 2) * self.px, text="z", fill=CREAM if self.outfit["hat"].get() else BODY,
+                                    font=("Consolas", -int(self.px * (2 + i * 0.6)), "bold"))
+
+    def note(self, x, y, color):
+        """一个小音符。"""
+        self.box(x, y + 1.4, 1, 0.8, color)
+        self.box(x + 0.8, y, 0.35, 2, color)
+        self.box(x + 0.8, y, 1, 0.5, color)
+
+    def draw_trick(self, s, t, top):
+        hand = lambda x, y: self.box(x, y, 2, 2, BODY)
+        if s in ("dance", "guitar"):          # 飘音符
+            for i, (x, c) in enumerate(((0.2, "#5B8DEF"), (15.6, HEART))):
+                self.note(x + math.sin(t / 8 + i) * 0.3, 6 - (t / 9 + i * 3) % 6, c)
+        if s == "guitar":
+            self.box(11, top + 3.6, 6, 0.9, "#6B4226")
+            self.box(16.5, top + 3.2, 1.2, 1.7, "#4A2E1A")
+            self.box(5, top + 2.9 + 1.2, 4, 3.4, "#7A2E1D")
+            self.box(8.5, top + 4.4, 3, 2.6, "#7A2E1D")
+            self.box(7.4, top + 5, 1.5, 1.5, "#F2C14E")
+            hand(5.6 + t // 5 % 2, top + 5)
+            hand(13.6 - t // 15 % 2, top + 3.4)
+        elif s == "lasso":                    # 头顶转绳圈
+            hand(1, top + 3)
+            hand(15, top - 1)
+            p, a = self.px, t / 4
+            cx, rx = 10 + math.cos(a) * 0.8, 6
+            pts = [((cx + math.cos(k * math.tau / 20) * rx) * p, (1.9 + math.sin(k * math.tau / 20) * 1.3) * p)
+                   for k in range(21)]
+            wide = max(1, round(p * 0.4))
+            self.cv.create_line(*[v for q in pts for v in q], fill="#D9B36C", width=wide)
+            end = pts[int(a * 3) % 20]
+            self.cv.create_line(16 * p, (top - 0.5) * p, *end, fill="#D9B36C", width=wide)
+        elif s == "read":
+            turn = t % 70
+            self.box(4.2, top + 4.3, 9.6, 4, "#3B6FB5")
+            self.box(4.7, top + 4, 4.2, 3.8, CREAM)
+            self.box(9.1, top + 4, 4.2, 3.8, CREAM)
+            for k in range(3):
+                self.box(5.2, top + 4.7 + k, 3, 0.35, "#B8B0A4")
+                self.box(9.7, top + 4.7 + k, 3, 0.35, "#B8B0A4")
+            if turn < 10:                     # 翻页
+                self.box(12.5 - turn * 0.75, top + 3.6, 1.2, 4, "#EDE6DC")
+            hand(2.8, top + 5)
+            hand(13.2, top + 5)
+        elif s == "coffee":
+            sip = t // 35 % 3 == 2
+            y = top + (3.6 if sip else 5)
+            x = 8 if sip else 11
+            hand(1, top + 3)
+            self.box(x, y, 3, 2.8, CREAM)
+            self.box(x, y, 3, 0.6, "#6B4226")
+            self.box(x - 0.8, y + 0.7, 0.8, 1.4, CREAM)
+            hand(x + 2.5, y + 0.6)
+            if not sip:
+                for i in range(2):
+                    self.box(x + 0.6 + i * 1.3 + math.sin(t / 6 + i) * 0.3, y - 1.2 - (t / 10 + i) % 2, 0.5, 0.9, "#DCDCE0")
+        elif s == "snack":
+            left = 3 - min(3, t // 50 % 4)    # 越咬越小
+            chew = t // 5 % 2
+            hand(1, top + 3)
+            self.box(8, top + 4.6, 2, 0.5 + chew * 0.5, EYE)
+            if left:
+                self.box(10, top + 4, left * 1.1, 3, "#F0CF94")
+                self.box(10.4, top + 4.6, 0.6, 0.6, "#5A3A22")
+                if left > 1:
+                    self.box(11.4, top + 5.8, 0.6, 0.6, "#5A3A22")
+                for i in range(3):            # 掉渣
+                    self.box(9 + i, top + 6 + (t / 6 + i) % 3, 0.4, 0.4, "#F0CF94")
+            hand(10 + left * 1.1, top + 4.6)
+        elif s == "lift":                     # 杠铃
+            y = top - (3.5 if t // 18 % 2 else -1)
+            if self.outfit["hat"].get() and t // 18 % 2:
+                y -= 2
+            self.box(0.5, y + 0.8, 17, 0.5, "#9AA1AC")
+            for x in (0, 16.6):
+                self.box(x, y - 0.6, 1.4, 3.4, "#3A3F47")
+            hand(1.6, y + 0.4)
+            hand(14.4, y + 0.4)
+            for x in (1.9, 15.1):             # 伸长的胳膊
+                self.box(x, min(y + 1, top + 3), 1.1, abs(top + 3 - y) + 1, BODY)
+            if not t // 18 % 2:
+                self.box(15.8, top - 1.5, 0.6, 1, "#7FB6F0")
+        elif s == "bubbles":
+            hand(1, top + 3)
+            hand(14, top + 3.6)
+            self.box(12, top + 4, 2.4, 0.4, "#5FB58A")
+            p = self.px
+            for i in range(5):
+                k = (t / 70 + i / 5) % 1
+                x, y, r = 12 + math.sin(k * 5 + i) * 3 * k, top + 3.5 - k * 10, 0.5 + k * 0.9
+                x = min(x, COLS - r - 0.2)
+                self.cv.create_oval((x - r) * p, (y - r) * p, (x + r) * p, (y + r) * p, outline="#8FC7F5",
+                                    width=max(1, p // 4))
+                self.box(x - r * 0.4, y - r * 0.5, 0.4, 0.4, CREAM)
+
+    def draw_jet(self, t, top):
+        """背后两个燃料罐，点火后喷火。"""
+        for x in (1.2, 14.8):
+            self.box(x + 0.5, top - 1, 1, 1, "#C0392B")
+            self.box(x, top, 2, 5.5, "#B9C0CA")
+            self.box(x, top + 1.2, 2, 0.6, "#7C8694")
+            self.box(x + 0.4, top + 5.5, 1.2, 0.7, "#4A4F57")
+            n = (1.5 if self.mt < 14 else 4.5) + t // 2 % 2
+            y = top + 6.2
+            self.box(x, y, 2, n * 0.5, "#F2B430")
+            self.box(x + 0.4, y + n * 0.5, 1.2, n * 0.5, "#E8642C")
+            self.box(x + 0.6, y, 0.8, n * 0.35, CREAM)
+
+    def draw_chute(self, top):
+        """红白条纹伞，两根绳子拉到钳子上。"""
+        k = min(1, (self.mt - 10) / 8)        # 慢慢撑开
+        p, half = self.px, 9 * k
+        for x0, x1 in ((9 - half + 0.3, 2), (9 + half - 0.3, 16), (9 - half / 3, 2), (9 + half / 3, 16)):
+            self.cv.create_line(x0 * p, 4 * p, x1 * p, (top + 1) * p, fill="#E9E2D8", width=max(1, p // 4))
+        for row, w in ((0, 0.45), (1, 0.75), (2, 0.92), (3, 1)):
+            for i in range(6):
+                self.box(9 + (i - 3) * half * w / 3, row, half * w / 3, 1, ("#E8456B", CREAM)[i % 2])
+
+    def draw_eyes(self, s, t, top, asleep, walking):
+        gx, gy = 0, 0
+        if walking:
+            gx = self.dir
+        elif s in ("idle", "wave", "alert"):
+            gx, gy = self.gaze()
+        elif s == "think":
+            gx, gy = 0.7, -0.6
+        elif s == "work":
+            gx, gy = (-0.4, 0.4)[t // 12 % 2], 0.3
+        elif s == "juggle":
+            gx, gy = math.sin(t / 6) * 0.7, -0.6
+        elif s in ("read", "guitar", "snack"):
+            gx, gy = math.sin(t / 10) * 0.5 if s == "read" else 0, 0.5
+        elif s in ("bubbles", "lasso"):
+            gx, gy = 0.6, -0.5
+        for x in (5, 12):
+            if s == "dizzy":          # 转圈圈
+                a = t / 4
+                self.box(x - 0.6, top + 1.6, 2.2, 2.2, CREAM)
+                self.box(x + 0.1 + math.cos(a) * 0.7, top + 2.3 + math.sin(a) * 0.7, 0.8, 0.8, EYE)
+            elif s == "stretch" or s == "lift" and not t // 18 % 2 or s == "coffee" and t // 35 % 3 == 2:
+                self.box(x - 0.5, top + 3, 2, 0.5, EYE)
+            elif s == "error":          # ×  ×
+                for i, j in ((0, 0), (2, 0), (1, 1), (0, 2), (2, 2)):
+                    self.box(x - 0.4 + i * 0.6, top + 1.8 + j * 0.6, 0.6, 0.6, EYE)
+            elif s == "done":         # ^  ^
+                for i, j in ((0, 1), (1, 0), (2, 1)):
+                    self.box(x - 0.5 + i * 0.7, top + 2 + j * 0.7, 0.7, 0.7, EYE)
+            elif asleep:
+                self.box(x - 0.5, top + 3, 2, 0.5, EYE)
+            elif t % 110 < 5:
+                self.box(x + gx, top + 3 + gy, 1, 0.5, EYE)
+            else:
+                self.box(x + gx, top + 2 + gy, 1, 2, EYE)
+
+    def draw_prop(self, s, t, top, flying):
+        if s == "work" and not flying:        # 抱着笔记本敲键盘
+            self.box(4.5, GROUND - 4.2, 9, 3.7, "#4A4F57")
+            self.box(8.5, GROUND - 2.8, 1, 1, "#C9CED6")
+            self.box(3.5, GROUND - 0.6, 11, 0.6, "#2F333A")
+            a = t // 4 % 2
+            self.box(2, GROUND - 3 + a, 2.5, 2, BODY)
+            self.box(13.5, GROUND - 2 - a, 2.5, 2, BODY)
+        elif s == "think":                    # 想事情的泡泡
+            self.box(12, 5.6, 1, 1, CREAM)
+            self.box(8, 1, 9, 4, CREAM)
+            for i in range(t // 10 % 4):
+                self.box(9.5 + i * 2.3, 2.5, 1.2, 1.2, BODY)
+        elif s == "juggle":                   # 抛三个球
+            for i, c in enumerate(("#5B8DEF", "#F2C14E", "#5FB58A")):
+                a = t / 9 + i * math.tau / 3
+                self.box(8.2 + 6 * math.cos(a), 4 + 2.8 * math.sin(a), 1.6, 1.6, c)
+        elif s == "alert" and t // 8 % 4:     # 感叹号
+            x = 0.3 if self.outfit["hat"].get() else 8     # 戴帽子时挪到旁边
+            self.box(x, 0.5, 2, 4, "#F2B430")
+            self.box(x, 5.2, 2, 1.6, "#F2B430")
+        elif s == "error":                    # 冒烟
+            for i in range(3):
+                k = (t / 12 + i) % 3
+                self.box(8 + (i - 1) * 2.5, 6 - k * 2, 1.4, 1.4, "#8C8C8C")
+        elif s == "done":                     # 彩纸
+            for i in range(8):
+                y = (t * 0.2 + i * 2.7) % 8
+                self.box(1 + i * 2.1, y, 0.8, 0.8, ("#5B8DEF", "#F2C14E", "#5FB58A", HEART)[i % 4])
+        elif s == "sweep" and not flying:     # 扫地
+            d = math.sin(t / 5) * 1.2
+            self.box(15.5 + d / 2, top, 0.8, 6, "#9A6B3F")
+            self.box(14.5 + d, GROUND - 3, 3, 3, "#E3B75A")
+
+
+if __name__ == "__main__":
+    # 只允许开一只
+    mutex = kernel32.CreateMutexW(None, False, "ClawdDesktopPet")
+    if kernel32.GetLastError() != 183:
+        Clawd().root.mainloop()
