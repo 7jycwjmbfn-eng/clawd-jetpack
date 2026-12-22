@@ -5,11 +5,11 @@
 """
 import math
 
-BODY, SHADE, SHELL = "#D97757", "#BF6348", "#C96B4C"
-CREAM, STEEL, EYE, GOLD, RED, GREEN = "#FFF8F0", "#8A95A3", "#1A1A1A", "#F2C14E", "#D63B4B", "#5FB58A"
+BODY, SHADE = "#D97757", "#BE684D"
+CREAM, EYE, GOLD, RED, GREEN = "#FFF8F0", "#1A1A1A", "#F2C14E", "#D63B4B", "#5FB58A"
 GROUND = 17
 LENGTH = 560                                  # 整套节目多少帧
-# 四条腿在身体上的位置 (左右, 前后)。前后错开，侧身时才看得出是四条
+# 四条腿的大致位置 (左右, 前后)，编排里收腿时用
 HIPS = ((-4.5, 1.8), (-2.5, -1.8), (2.5, 1.8), (4.5, -1.8))
 sin, cos, pi = math.sin, math.cos, math.pi
 
@@ -58,7 +58,7 @@ def jump(f, u):
     """空中转两圈，手脚收紧。"""
     tuck = sin(pi * u)
     legs = tuple((-x * 0.45 * tuck, 0, 0.5 * tuck * (i % 2)) for i, (x, _) in enumerate(HIPS))
-    return 2.6, 3.6 * sin(pi * u), pi + ease(u) * 4 * pi, 0, legs, ((-1.5 * tuck, 3 * tuck, 5.2),) * 2
+    return 2.6, 2.8 * sin(pi * u), pi + ease(u) * 4 * pi, 0, legs, ((-1.5 * tuck, 3 * tuck, 5.2),) * 2
 
 
 def landing(f, u):
@@ -134,120 +134,169 @@ def speed(k):
 
 
 # ---------- 会转身的 Clawd ----------
-def limb(c, x0, y0, x1, y1, wide, color):
-    """用方块一格格接出来的胳膊或腿。"""
-    n = max(2, math.ceil(max(abs(x1 - x0), abs(y1 - y0)) / 0.8))
-    for i in range(n + 1):
-        x, y = x0 + (x1 - x0) * i / n, y0 + (y1 - y0) * i / n
-        c.box(x - wide / 2, y - wide / 2, wide, wide, color)
+# 画在细一档的像素格上：身体 16 点宽、9 点高，一点是 0.75 格。
+# 转身不画窄侧影：身体一直是大方块，侧面用一条深色边表示，眼睛跟着平移。
+DOT = 0.75
+WIDE, TALL = 16, 9
+LEGS = (0, 4, 10, 14)                         # 四条腿在身体下的位置，每条 2 点宽
+# 朝向 0~4（正面、斜前、侧、斜后、背面）-> (身体宽, 后侧深色边宽, 前侧深色边宽, 两眼位置)
+VIEWS = ((16, 0, 0, (2, 12)), (16, 3, 0, (5, 13)), (15, 4, 0, (5, 11)), (16, 0, 4, ()), (16, 0, 0, ()))
 
 
 def figure(c, f, mood):
     n, lift, yaw, lean, *rest = pose_at(f)
     legs = [rest[i * 3:i * 3 + 3] for i in range(4)]
     arms = [rest[12 + i * 3:15 + i * 3] for i in range(2)]
-    a = round(yaw * c.dir / (pi / 4)) * pi / 4                # 分八个朝向，保持像素感
-    C, S = cos(a), sin(a)
-    C, S = (0 if abs(C) < 0.01 else C), (0 if abs(S) < 0.01 else S)
-    wide = 7 + 5 * abs(C)
-    floor = GROUND - 0.4 - lift
-    bottom = floor - n
-    top = bottom - 7
-    lean *= S
+    turn = round(yaw * c.dir / (pi / 4)) % 8                  # 分八个朝向
+    way = 1 if turn <= 4 else -1                              # 脸朝画面右边还是左边
+    view = min(turn, 8 - turn)
+    a = turn * pi / 4
+    C, S = round(cos(a), 2), round(sin(a), 2)
+    wide, back_edge, front_edge, eyes = VIEWS[view]
+    dots = {}
 
-    def spot(x, z):
-        return 9 + x * C + z * S, -x * S + z * C              # 画面上的横坐标，离我们多近
+    def put(x, y, w, h, color):
+        for j in range(int(y), int(y + h)):
+            for i in range(int(x), int(x + w)):
+                if 0 <= i < 24:
+                    dots[i, j] = color
 
-    def tilt(y):
-        return round(lean * (bottom - y) * 4) / 4
+    def px(v):
+        return int(math.floor(v / DOT + 0.5))
+
+    # 竖向以冰面为 0，往上是负数
+    beat = 1 if view != 2 and lift < 0.1 and sin(f / 4.5) > 0.6 else 0     # 跟着拍子压扁一点
+    foot = -1 - px(lift)
+    hip = foot - max(1, px(n * 0.8))
+    head = hip - TALL + beat
+    back = max(-(ox * C + oz * S) * way for ox, oz, _ in legs)               # 有腿往后伸时，身体往前让两点
+    left = 12 - wide // 2 + (way * 2 if back > 3 and lift < 0.1 else 0)
+    lean = lean * S * 9
+
+    def slip(y):
+        """第 y 行往旁边错开几点，做出倾斜。"""
+        return round(lean * (hip - y) / TALL)
 
     def leg(i):
-        (hx, hz), (ox, oz, up) = HIPS[i], legs[i]
-        x0, near = spot(hx, hz)
-        x1, _ = spot(hx + ox, hz + oz)
-        x0 = min(max(x0, 9 - wide / 2 + 0.5), 9 + wide / 2 - 0.5)
-        x1, y1 = min(max(x1, 1), 17), floor - 1.2 - up
-        limb(c, x0, bottom - 0.4, x1, y1, 1, BODY if near >= 0 else SHADE)
-        c.box(x1 - 0.8, y1 + 0.2, 1.7, 0.7, CREAM)            # 冰鞋、冰刀
-        c.box(x1 - 1, y1 + 0.95, 2.1, 0.25, STEEL)
+        ox, oz, up = legs[i]
+        slot = LEGS[i] if way * (1 if view < 3 else -1) > 0 else LEGS[::-1][i]
+        dx = px(ox * C + oz * S)
+        if abs(dx) > 3:                                       # 伸得远的腿从身体边上出去
+            slot = 0 if dx < 0 else wide - 2
+        x0 = left + min(slot, wide - 2)
+        dx = max(-x0, min(22 - x0, dx))
+        y1 = foot - 1 - px(up)
+        color = SHADE if back_edge and (slot < 3 if way > 0 else slot > 12) else BODY
+        steps = max(abs(dx), y1 - hip + 1, 1)
+        for q in range(steps + 1):
+            u = q / steps
+            put(x0 + round(dx * u), round(hip - 1 + (y1 - hip + 1) * u), 2, 1 if abs(dx) < 3 else 2, color)
+        put(x0 + dx, y1, 2, 1, CREAM)                         # 白冰鞋和冰刀
+        put(x0 + dx + min(way, 0), y1 + 1, 3, 1, "#A9BCCF")
 
     def arm(i):
         out, front, low = arms[i]
         side = (-1, 1)[i]
-        x0, _ = spot(side * 5, 0)
-        x1, _ = spot(side * (6 + out), front)
-        x0 = min(max(x0, 9 - wide / 2 + 0.6), 9 + wide / 2 - 0.6) + tilt(top + 4.6)
-        x1, y1 = min(max(x1 + tilt(top + low), 1), 17), max(1, top + low)
-        near = arm_near(i) >= 0
-        limb(c, x0, top + 4.6, x1, y1, 1.2, BODY if near else SHADE)
-        c.box(x1 - 1, y1 - 1, 2, 2, BODY if near else SHADE)
+        flat_c = C if abs(C) > 0.1 else 0.7
+        x = side * (6 + max(-6, out)) * flat_c + front * S
+        if abs(front * S) > 3 and side * front * S > 0 or view == 2 and abs(front) > 5:
+            x = front * S * 1.35                              # 往前或往后伸直
+        y = head + px(low)
+        trailing = back_edge and x * way < 0
+        color = SHADE if trailing else BODY
+        if low < 0:                                           # 举过头顶
+            gx = 12 + round(math.copysign(5, x)) - 2 + slip(head)
+            put(gx, head - 4, 4, 4, color)
+        elif abs(x) < 5:                                      # 收在身前，背面看不见
+            if view < 3:
+                gx = 12 + px(x) - 2
+                put(gx, y - 1, 4, 3, BODY)
+                put(gx - 1, y, 1, 3, SHADE)
+                put(gx, y + 2, 4, 1, SHADE)
+        else:                                                 # 往旁边伸：贴身一截，外面一截随高低错开
+            sign = 1 if x > 0 else -1
+            mid = head + 4
+            edge = (left + wide if sign > 0 else left) + slip(mid)
+            reach = 3 + min(2, max(0, px(abs(x) - 6.5)))
+            y = max(head - 1, min(mid + 3, y))
+            near, far = 2, reach - 1
+            joint = round((mid + y) / 2)
+            put(edge if sign > 0 else edge - near, joint - 1, near, 3, color)
+            put(edge + near - 1 if sign > 0 else edge - near - far + 1, y - 1, far, 3, color)
 
-    def arm_near(i):
-        return spot((-1, 1)[i] * (6 + arms[i][0]), arms[i][1])[1]
-
-    order = sorted(range(4), key=lambda i: spot(*HIPS[i])[1])
-    for i in order:
+    # 后面的腿先画
+    for i in sorted(range(4), key=lambda i: -legs[i][2]):
         leg(i)
-    behind = [i for i in (0, 1) if arm_near(i) < -0.5]
-    for i in behind:
-        arm(i)
-
-    cape = c.outfit["extra"].get() == "披风"
-    flow = -S * 1.2 + sin(f / 4) * 0.4
-    if cape and C >= 0:
-        c.box(9 - wide / 2 - 1 + flow, top + 1.5, wide + 2, bottom - top, "#8E1F2F")
-
-    for row in range(7):                                      # 身体一行行画，才能前倾
-        c.box(9 - wide / 2 + tilt(top + row + 0.5), top + row, wide, 1, BODY)
-    if C < 0:                                                 # 背面：背壳、两道壳纹和小尾巴
-        w = wide - 3
-        x = 9 - w / 2
-        c.box(x, top + 1, w, 4.6, SHELL)
-        c.box(x + 0.8, top + 0.6, w - 1.6, 0.4, SHELL)
-        c.box(x + 0.8, top + 5.6, w - 1.6, 0.4, SHELL)
-        for y, trim in ((2.3, 0.6), (4, 1.2)):
-            c.box(x + trim, top + y, w - trim * 2, 0.35, SHADE)
-        c.box(8.75, top + 1.2, 0.5, 4.2, SHADE)
-        c.box(8.4, bottom - 0.8, 1.2, 0.8, SHADE)
-    elif C == 0:                                              # 侧面：背后露出一条壳边
-        for row in range(1, 6):
-            c.box(9 - S * 3.1 - 0.4 + tilt(top + row + 0.5), top + row, 0.8, 1, SHELL)
-
-    if C >= 0:
-        for ex in (-3.5, 3.5) if C else (0,):
-            x = 9 + ex * C + S * 2.1 + tilt(top + 3)
+    for i in (0, 1):
+        if view > 2:
+            arm(i)
+    for y in range(head, hip):
+        x = left + slip(y)
+        put(x, y, wide, 1, BODY)
+        put(x if way > 0 else x + wide - back_edge, y, back_edge, 1, SHADE)
+        put(x + wide - front_edge if way > 0 else x, y, front_edge, 1, SHADE)
+    if view == 4:                                             # 背面：没有脸，露出小尾巴
+        put(11, hip - 2, 2, 2, SHADE)
+    def face():
+        for e in eyes:
+            x = left + (e if way > 0 else wide - 2 - e) + slip(head + 3)
             if mood == "happy":
-                for i, j in ((0, 1), (1, 0), (2, 1)):
-                    c.box(x - 1.05 + i * 0.7, top + 2 + j * 0.7, 0.7, 0.7, EYE)
+                for i, j in ((-1, 1), (0, 0), (1, 0), (2, 1)):
+                    put(x + i, head + 2 + j, 1, 1, EYE)
             elif mood == "shut" or f % 110 < 5:
-                c.box(x - 1, top + 3, 2, 0.5, EYE)
+                put(x - 1 + (way < 0 and e == 13), head + 3, 3, 1, EYE)
             else:
-                c.box(x - 0.5, top + 2, 1, 2, EYE)
+                put(x, head + 2, 2, 2, EYE)
+
+    face()
+
+    def flush():
+        """把像素按行拼成长条画出去，然后清空。"""
+        for y in sorted({j for _, j in dots}):
+            row = sorted(i for i, j in dots if j == y)
+            while row:
+                i = j = row[0]
+                while (j + 1, y) in dots and dots[j + 1, y] == dots[i, y]:
+                    j += 1
+                c.box(i * DOT, GROUND - 0.3 + y * DOT, (j + 1 - i) * DOT, DOT, dots[i, y])
+                row = [q for q in row if q > j]
+        dots.clear()
+
+    top = GROUND - 0.3 + head * DOT
+    bottom = GROUND - 0.3 + hip * DOT
+    span = wide * DOT
+    cape = c.outfit["extra"].get() == "披风"
+    behind = view > 2
+    flow = -S * 1.2 + sin(f / 4) * 0.4
+    if cape and not behind:
+        c.box(9 - span / 2 - 1 + flow, top + 1.5, span + 2, bottom - top, "#8E1F2F")
+    flush()
 
     def wear(parts, back_ok):
         big = []
         for x, y, w, h, color in parts:
-            if C < 0:                                         # 前面的小装饰背面看不见
+            if behind:                                        # 前面的小装饰背面看不见
                 inside = any(X <= x and x + w <= X + W and Y <= y + 0.11 and y + h <= Y + H + 0.41 for X, Y, W, H in big)
                 if not back_ok(w) or w <= 2.2 and inside:
                     continue
             big.append((x, y, w, h))
-            r = wide / 12
-            mid = (x + w / 2 - 9) * r * (-1 if C < 0 else 1) + (S * 1.4 * (w < 5 and y > 0) if C >= 0 else 0)
+            r = span / 12
+            mid = (x + w / 2 - 9) * r * (-1 if behind else 1) + (S * 1.6 if w < 5 and y > 0 and not behind else 0)
             drift = flow * 0.6 if y >= 6 else 0               # 围巾尾巴飘起来
-            c.box(9 + mid - w * r / 2 + tilt(top + y) + drift, top + y, w * r, h, color)
+            c.box(9 + mid - w * r / 2 + slip(head + y / DOT) * DOT + drift, top + y, w * r, h, color)
 
-    extra, glasses = c.worn("extra"), c.worn("glasses")
-    wear(extra, lambda w: w >= 12)
-    if cape and C < 0:
-        c.box(9 - wide / 2 - 0.5, top + 0.8, wide + 1, 3, "#A82836")
-        c.box(9 - wide / 2 - 1 + flow, top + 3.8, wide + 2, bottom - top - 3, "#A82836")
-    wear(glasses, lambda w: w >= 11)
+    wear(c.worn("extra"), lambda w: w >= 12)
+    if cape and behind:
+        c.box(9 - span / 2 - 0.5, top + 0.8, span + 1, 3, "#A82836")
+        c.box(9 - span / 2 - 1 + flow, top + 3.8, span + 2, bottom - top - 3, "#A82836")
+    wear(c.worn("glasses"), lambda w: w >= 11)
     wear(c.worn("hat"), lambda w: True)
-    for i in (0, 1):
-        if i not in behind:
+    if not behind:
+        for i in (0, 1):
             arm(i)
-    return a
+        if min(q[2] for q in arms) >= 0 and not c.worn("glasses"):
+            face()                                            # 钳子挥过脸时，眼睛还在最前面
+        flush()
 
 
 def skate(c, t, k, top):
