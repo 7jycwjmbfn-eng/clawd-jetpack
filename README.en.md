@@ -20,8 +20,8 @@ The app is unsigned, so Windows may show a warning. To run from source instead, 
 
 - **Drop it on a window**: it jetpacks to the top edge, rides along when the window moves, and parachutes off when the window closes.
 - **Drop it in mid-air**: it parachutes down. **Fling it upward**: it launches.
-- **Outfits and tricks**: 13 hats, 4 glasses, 6 accessories, plus guitar, lasso, coffee, weightlifting and more.
-- **Agent status**: it types while tools run, juggles for subagents or parallel sessions, waves when you need to approve something, and throws confetti when a turn finishes.
+- **Outfits and tricks**: 13 hats, 4 glasses, 6 accessories, and 28 tricks: guitar, breakdance, hula, backflips, figure skating, racing, fishing, magic, fireworks and more.
+- **Agent status**: it types, hammers or writes while tools run, juggles for subagents or parallel sessions, waves when you need to approve something, and throws confetti or lifts a trophy when a turn finishes.
 
 ## Supported tools
 

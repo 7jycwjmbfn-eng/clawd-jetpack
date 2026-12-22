@@ -15,7 +15,8 @@ import tkinter as tk
 from tkinter import filedialog
 
 import clawd_agents as agents
-from clawd_wardrobe import EXTRAS, GLASSES, HATS, SAY, SETS, SLOTS, TRICKS
+import clawd_tricks as tricks
+from clawd_wardrobe import EXTRAS, FAVORITES, GLASSES, HATS, SAY, SETS, SLOTS, TRICKS
 
 if sys.platform == "darwin":
     from clawd_mac import (FONT, FONT_SIZE, KEY, MENU_CLICKS, MONO, autostart, away_seconds, button_style, fullscreen,
@@ -94,6 +95,8 @@ class Clawd:
         self.px = cfg.get("size") if cfg.get("size") in (4, 7, 11) else 7
         self.state, self.left = "idle", 60   # 自己的动作和剩余帧数
         self.agent = None                    # AI 工具的状态，优先于自己的动作
+        self.style = 0                       # 同一个 AI 状态有几种画法，每次换状态抽一种
+        self.pose = (0, 0, 0)                # 画身体时的偏移和翻转
         self.told = set()
         self.napping = False                 # 因为没人动键鼠而睡着
         self.t = 0
@@ -156,8 +159,8 @@ class Clawd:
         m.add_cascade(label="换装", menu=dress)
         show = tk.Menu(m, tearoff=0)
         show.add_command(label="挥挥手", command=lambda: self.act("wave", 75))
-        for code, (name, _) in TRICKS.items():
-            show.add_command(label=name, command=lambda code=code: self.perform(code, True))
+        for i, (code, (name, _)) in enumerate(TRICKS.items(), 1):
+            show.add_command(label=name, columnbreak=i % 10 == 0, command=lambda code=code: self.perform(code, True))
         m.add_cascade(label="表演", menu=show)
         m.add_command(label="睡觉", command=lambda: self.act("sleep", 900))
         m.add_command(label="背火箭飞上去", command=self.fly_up)
@@ -320,6 +323,10 @@ class Clawd:
 
     def perform(self, code, asked=False):
         self.act(code, TRICKS[code][1])
+        if code in tricks.MOVE:
+            l, _, r, _ = work_area()          # 往宽敞的那边走
+            lo, hi = self.spots(self.perch[1]) if self.perch and self.spots(self.perch[1]) else (l, r)
+            self.dir = 1 if self.x + self.w / 2 < (lo + hi) / 2 else -1
         if asked or random.random() < 0.4:
             self.talk(code, asked)
 
@@ -352,7 +359,7 @@ class Clawd:
         self.save()
 
     def stay(self):
-        if self.lazy.get() and self.state == "walk":
+        if self.lazy.get() and self.state in tricks.MOVE:
             self.act("idle", 60)
         self.save()
 
@@ -366,10 +373,15 @@ class Clawd:
 
     def choose(self):
         calm = self.lazy.get()
-        s = random.choices(["idle", "walk", "wave", "fly", "trick"], [5, 0 if calm else 5, 0.7, 0 if calm else 0.6, 1.6])[0]
+        s = random.choices(["idle", "walk", "wave", "fly", "trick", "fidget"],
+                           [5, 0 if calm else 5, 0.7, 0 if calm else 0.6, 2, 1.6])[0]
         if s == "trick":
-            cowboy = self.outfit["hat"].get() == "牛仔帽"
-            self.perform(random.choice([*TRICKS, *["lasso"] * (6 if cowboy else 0)]))
+            pool = [code for code in TRICKS if not (calm and code in tricks.MOVE)]
+            self.perform(random.choice(pool + list(FAVORITES.get(self.outfit["hat"].get(), ())) * 4))
+            return
+        if s == "fidget":
+            code = random.choice(list(tricks.FIDGETS))
+            self.act(code, tricks.FIDGETS[code])
             return
         if s == "fly":
             self.act("idle", 60)
@@ -551,7 +563,10 @@ class Clawd:
             self.hidden = not self.hidden
             self.hush()
             self.root.withdraw() if self.hidden else self.root.deiconify()
+        before = self.agent
         self.agent, news = read_agents()
+        if self.agent != before:
+            self.style = random.randrange(6)
         for f, ts, s, tool, name in news:
             if (f, ts) not in self.told:
                 self.told.add((f, ts))
@@ -672,11 +687,12 @@ class Clawd:
                     self.left -= 1
                     if self.left <= 0:
                         self.choose()
-                    if self.state == "walk" and not self.mode:
+                    if self.state in tricks.MOVE and not self.mode:
                         lo, hi = l, r - self.w
                         if self.perch:
                             lo, hi = (v - self.w / 2 for v in self.spots(self.perch[1]))
-                        self.x += self.dir * self.px * 0.22
+                        step = tricks.MOVE[self.state]
+                        self.x += self.dir * self.px * (step(self.progress(self.state)) if callable(step) else step)
                         if self.x <= lo or self.x >= hi:
                             self.dir = 1 if self.x <= lo else -1
                             self.x = min(max(self.x, lo), hi)
@@ -692,8 +708,23 @@ class Clawd:
     # ---------- 绘制（单位：格） ----------
     def box(self, x, y, w, h, color):
         p = self.px
+        dx, dy, turn = self.pose
+        for _ in range(turn):                 # 绕身体中心转 90 度
+            x, y, w, h = 9 - (y + h - 12.5), 12.5 + (x - 9), h, w
+        x, y = x + dx, y + dy
         self.cv.create_rectangle(round(x * p), round(y * p), round((x + w) * p), round((y + h) * p),
                                  fill=color, width=0)
+
+    def progress(self, code):
+        """这个表演做到哪了，0~1。"""
+        return 1 - min(1, max(0, self.left / (TRICKS[code][1] if code in TRICKS else tricks.FIDGETS[code])))
+
+    def worn(self, slot):
+        return next(items for _, key, items in SLOTS if key == slot).get(self.outfit[slot].get(), ())
+
+    def line(self, pts, color, wide=0.4):
+        p = self.px
+        self.cv.create_line(*[v * p for q in pts for v in q], fill=color, width=max(1, round(p * wide)))
 
     def gaze(self):
         """眼睛朝鼠标方向偏多少格。"""
@@ -712,7 +743,8 @@ class Clawd:
         walking = s == "walk" and not flying
 
         leg = 1 if asleep else 2
-        trick = s if s in TRICKS and not flying else None
+        trick = s if (s in TRICKS or s in tricks.FIDGETS) and not flying else None
+        k = self.progress(trick) if trick else 0
         bob = 1 if s in ("idle", "think", "juggle") and not flying and t // 22 % 2 else 0
         if trick == "dance":
             bob = t // 7 % 2
@@ -726,6 +758,14 @@ class Clawd:
             self.draw_jet(t, top)
         elif self.mode == "chute" and self.mt > 10 and not held:
             self.draw_chute(top)
+
+        if trick in tricks.SOLO:
+            tricks.SOLO[trick](self, t, k, top)
+            self.draw_love()
+            return
+        if trick in tricks.BACK:
+            tricks.BACK[trick](self, t, k, top)
+        self.pose = tricks.POSE[trick](self, t, k) if trick in tricks.POSE else (0, 0, 0)
 
         # 四条腿：走路时交替抬起，拎起来时乱蹬
         for i, x in enumerate((4, 6, 11, 13)):
@@ -745,41 +785,35 @@ class Clawd:
             ly = ry = top + (t // 4 % 2)
         elif s == "wave":
             ry = top - 1 + (t // 6 % 2) * 2
-        elif s == "alert":
-            ry = top - 1 + t // 4 % 2
-        elif s == "juggle":
-            ly, ry = top + 1 + t // 6 % 2, top + 2 - t // 6 % 2
-        elif s == "think":
-            ry = top + 4
-        elif asleep:
-            ly = ry = top + 4
-        elif trick == "dance":
-            ly, ry = (top - 1, top + 4) if t // 14 % 2 else (top + 4, top - 1)
-        elif trick == "stretch":
-            ly = ry = top - 1
-        elif s == "dizzy":
-            ly, ry = top + 3 + t // 8 % 2, top + 4 - t // 8 % 2
-        if trick in (None, "dance", "stretch") and (s != "work" or flying):
+        elif trick in tricks.HANDS:
+            ly, ry = tricks.HANDS[trick](self, t, k, top)
+        if (trick in (None, "dance", "stretch") or trick in tricks.HANDS) and (s != "work" or flying):
             self.box(1, ly, 2, 2, BODY)
             self.box(15, ry, 2, 2, BODY)
 
-        self.draw_eyes(s, t, top, asleep, walking)
+        self.draw_eyes(s, t, top, asleep, walking, tricks.LOOK[trick](t, k) if trick in tricks.LOOK else None)
         for _, key, items in SLOTS[::-1]:     # 配饰、眼镜、帽子
             for x, y, w, h, color in items.get(self.outfit[key].get(), ()):
                 self.box(x, top + y, w, h, color)
-        if trick:
+        self.pose = (0, 0, 0)
+        if trick in tricks.FRONT:
+            tricks.FRONT[trick](self, t, k, top)
+        elif trick:
             self.draw_trick(trick, t, top)
         if not held and self.mode not in ("jet", "chute"):
             self.draw_prop(s, t, top, flying)
 
-        if self.love:
-            y = 1 + self.love / 40 * 3
-            for dx, dy, w in ((0, 0, 1), (2, 0, 1), (0, 0.5, 3), (0.5, 1.5, 2), (1, 2, 1)):
-                self.box(14 + dx, y + dy, w, 1, HEART)
+        self.draw_love()
         if asleep:
             for i in range(t // 20 % 4):
                 self.cv.create_text((12 + i * 1.8) * self.px, (7 - i * 2) * self.px, text="z", fill=CREAM if self.outfit["hat"].get() else BODY,
                                     font=(MONO, -int(self.px * (2 + i * 0.6)), "bold"))
+
+    def draw_love(self):
+        if self.love:
+            y = 1 + self.love / 40 * 3
+            for dx, dy, w in ((0, 0, 1), (2, 0, 1), (0, 0.5, 3), (0.5, 1.5, 2), (1, 2, 1)):
+                self.box(14 + dx, y + dy, w, 1, HEART)
 
     def note(self, x, y, color):
         """一个小音符。"""
@@ -897,9 +931,12 @@ class Clawd:
             for i in range(6):
                 self.box(9 + (i - 3) * half * w / 3, row, half * w / 3, 1, ("#E8456B", CREAM)[i % 2])
 
-    def draw_eyes(self, s, t, top, asleep, walking):
+    def draw_eyes(self, s, t, top, asleep, walking, look=None):
         gx, gy = 0, 0
-        if walking:
+        if look:
+            mood, gx, gy = look
+            s = {"happy": "done", "shut": "stretch"}.get(mood, s)
+        elif walking or s in tricks.MOVE:
             gx = self.dir
         elif s in ("idle", "wave", "alert"):
             gx, gy = self.gaze()
@@ -913,7 +950,7 @@ class Clawd:
             gx, gy = math.sin(t / 10) * 0.5 if s == "read" else 0, 0.5
         elif s in ("bubbles", "lasso"):
             gx, gy = 0.6, -0.5
-        for x in (5, 12):
+        for x in (5, 12) if not look or look[0] != "none" else ():
             if s == "dizzy":          # 转圈圈
                 a = t / 4
                 self.box(x - 0.6, top + 1.6, 2.2, 2.2, CREAM)
@@ -934,13 +971,17 @@ class Clawd:
                 self.box(x + gx, top + 2 + gy, 1, 2, EYE)
 
     def draw_prop(self, s, t, top, flying):
-        if s == "work" and not flying:        # 抱着笔记本敲键盘
+        if s == "work" and not flying and self.style % 3:
+            (tricks.hammer if self.style % 3 == 1 else tricks.write)(self, t, top)
+        elif s == "work" and not flying:      # 抱着笔记本敲键盘
             self.box(4.5, GROUND - 4.2, 9, 3.7, "#4A4F57")
             self.box(8.5, GROUND - 2.8, 1, 1, "#C9CED6")
             self.box(3.5, GROUND - 0.6, 11, 0.6, "#2F333A")
             a = t // 4 % 2
             self.box(2, GROUND - 3 + a, 2.5, 2, BODY)
             self.box(13.5, GROUND - 2 - a, 2.5, 2, BODY)
+        elif s == "think" and self.style % 3:
+            (tricks.hourglass if self.style % 3 == 1 else tricks.bulb)(self, t)
         elif s == "think":                    # 想事情的泡泡
             self.box(12, 5.6, 1, 1, CREAM)
             self.box(8, 1, 9, 4, CREAM)
@@ -958,6 +999,8 @@ class Clawd:
             for i in range(3):
                 k = (t / 12 + i) % 3
                 self.box(8 + (i - 1) * 2.5, 6 - k * 2, 1.4, 1.4, "#8C8C8C")
+        elif s == "done" and self.style % 2 and not flying:
+            tricks.trophy(self, t, top)
         elif s == "done":                     # 彩纸
             for i in range(8):
                 y = (t * 0.2 + i * 2.7) % 8
