@@ -13,7 +13,7 @@ app="dist/Clawd Jetpack.app"
 cp -R build/h1/clawd_hook "$app/Contents/Resources/hook"
 cp LICENSE NOTICE.md "$app/Contents/Resources/"
 plutil -replace LSUIElement -bool true "$app/Contents/Info.plist"     # 不占程序坞
-version=${CLAWD_VERSION:-0.3.0}
+version=${CLAWD_VERSION:-0.4.0}
 plutil -replace CFBundleShortVersionString -string "$version" "$app/Contents/Info.plist"
 codesign --force --deep --sign - "$app"                                # 临时签名，没有公证
 codesign --verify --deep --strict "$app"
