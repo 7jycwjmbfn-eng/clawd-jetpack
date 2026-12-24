@@ -106,6 +106,7 @@ def list_windows():
 
 def prepare(root):
     """透明、无边框、置顶。"""
+    ctypes.windll.winmm.timeBeginPeriod(1)    # 系统定时器默认 15.6 毫秒一格，不调细画面只有 20 来帧
     root.overrideredirect(True)
     root.attributes("-topmost", True)
     root.attributes("-transparentcolor", KEY)

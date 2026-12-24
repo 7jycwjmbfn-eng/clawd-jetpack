@@ -15,6 +15,7 @@ import tkinter as tk
 from tkinter import filedialog
 
 import clawd_agents as agents
+import clawd_motion as motion
 import clawd_tricks as tricks
 from clawd_wardrobe import EXTRAS, FAVORITES, GLASSES, HATS, SAY, SETS, SLOTS, TRICKS
 
@@ -26,12 +27,14 @@ else:
                                list_windows, only_one, prepare, window_rect, work_area)
 
 BODY = "#D97757"
+SHADE = "#BE684D"     # 转身时露出的侧面
 EYE = "#1A1A1A"
 HEART = "#E8456B"
 CREAM = "#FFF8F0"
 COLS, ROWS = 18, 22  # 画布格数，上方留给降落伞、道具，脚下留给火箭尾焰
 GROUND = 17          # 脚底所在行
-FPS = 30
+FPS = 60             # 每秒画多少次
+STEP = 30            # 动作和物理每秒走多少步，所有帧数都按它算
 SLEEP_AFTER = 60     # 键鼠多少秒没动就睡觉
 
 HOME = agents.HOME
@@ -100,6 +103,12 @@ class Clawd:
         self.told = set()
         self.napping = False                 # 因为没人动键鼠而睡着
         self.t = 0
+        self.frac = 0.0      # 离下一步还差多少，画面用它补出两步之间的样子
+        self.clock, self.last = 0.0, time.perf_counter()
+        self.wind = 0        # 起跳前下蹲还剩几步
+        self.power = 0
+        self.rig = motion.Rig()
+        self.soft = False    # 正在画的东西要不要跟着身体压扁、歪斜
         self.dir = 1
         self.vy = 0.0
         self.mode = None     # None 站着 / air 小跳或下坠 / jet 火箭 / chute 降落伞
@@ -135,6 +144,9 @@ class Clawd:
         x = cfg.get("x")
         self.x = float(x if isinstance(x, (int, float)) else random.randint(l, max(l, r - self.w)))
         self.y = float(b - self.foot)
+        self.was = self.x, self.y
+        self.spot = None
+        self.vel = 0, 0
 
         self.cv.bind("<ButtonPress-1>", self.press)
         self.cv.bind("<B1-Motion>", self.drag)
@@ -356,6 +368,7 @@ class Clawd:
         self.px = self.size.get()
         self.resize()
         self.x, self.y = mid - self.w / 2, foot - self.foot
+        self.was = self.x, self.y
         self.save()
 
     def stay(self):
@@ -368,8 +381,9 @@ class Clawd:
         self.napping = False
 
     def hop(self, power=1.7):
-        if not self.mode and self.grab is None:
-            self.set_mode("air", -power * self.px)
+        """先蹲一下再跳。"""
+        if not self.mode and self.grab is None and not self.wind:
+            self.wind, self.power = 4, power
 
     def choose(self):
         calm = self.lazy.get()
@@ -532,6 +546,7 @@ class Clawd:
             if land[1] and land[1] != self.perch and random.random() < 0.6:
                 self.talk("land", False)
             self.y, self.perch, self.skip, self.lost = land[0] - self.foot, land[1], None, 0
+            self.rig.kick(-0.05 - min(0.13, self.vy / self.px * 0.05))   # 落地压扁
             self.set_mode(None)
 
     def ride(self):
@@ -594,7 +609,7 @@ class Clawd:
         if self.grab is None:
             return
         if abs(e.x_root - self.start[0]) + abs(e.y_root - self.start[1]) > 5:
-            self.moved = True
+            self.moved, self.wind = True, 0
         if self.moved:
             if len(self.trail) == 1 and random.random() < 0.5:
                 self.talk("grab", False)
@@ -666,6 +681,33 @@ class Clawd:
 
     # ---------- 主循环 ----------
     def tick(self):
+        """按真实时间走：动作每秒 30 步，画面每秒 60 次，中间的位置插出来。"""
+        now = time.perf_counter()
+        self.clock, self.last = min(self.clock + (now - self.last) * STEP, 4), now
+        while self.clock >= 1:
+            self.clock -= 1
+            self.step()
+        self.frac = self.clock
+        self.draw()
+        self.move()
+        rate = 20 if self.hidden else 30 if self.state == "sleep" and not self.agent else FPS
+        self.root.after(max(1, round((now + 1 / rate - time.perf_counter()) * 1000)), self.tick)
+
+    def move(self):
+        """把窗口挪到两步之间的位置。"""
+        x, y = self.x, self.y
+        if self.grab is None and abs(x - self.was[0]) + abs(y - self.was[1]) < self.px * 9:
+            x, y = (a + (b - a) * self.frac for a, b in zip(self.was, (x, y)))
+        spot = f"{self.w}x{self.h}+{round(x)}+{round(y)}"
+        if spot != self.spot:
+            self.spot = spot
+            self.root.geometry(spot)
+            if self.bubble:
+                self.place_bubble()
+
+    def step(self):
+        self.vel = (self.x - self.was[0]) / self.px, (self.y - self.was[1]) / self.px     # 上一步实际挪了几格，拖动也算
+        self.was = self.x, self.y
         self.t += 1
         self.love = max(0, self.love - 1)
         if self.t % 8 == 0:
@@ -674,6 +716,11 @@ class Clawd:
         if self.grab is None:
             self.ride()
             self.mt += 1
+            if self.wind:
+                self.wind -= 1
+                if not self.wind and not self.mode:
+                    self.rig.kick(0.12)
+                    self.set_mode("air", -self.power * self.px)
             if self.mode == "jet":
                 self.step_jet()
             elif self.mode:
@@ -697,33 +744,47 @@ class Clawd:
                             self.dir = 1 if self.x <= lo else -1
                             self.x = min(max(self.x, lo), hi)
             self.x = min(max(self.x, l), r - self.w)
-        self.draw()
-        self.root.geometry(f"{self.w}x{self.h}+{int(self.x)}+{int(self.y)}")
-        if self.bubble:
-            self.place_bubble()
         if self.t % 60 == 0:
             self.root.attributes("-topmost", True)
-        self.root.after(1000 // FPS, self.tick)
 
     # ---------- 绘制（单位：格） ----------
     def box(self, x, y, w, h, color):
         p = self.px
         dx, dy, turn = self.pose
-        for _ in range(turn):                 # 绕身体中心转 90 度
-            x, y, w, h = 9 - (y + h - 12.5), 12.5 + (x - 9), h, w
+        if turn % 4:                          # 绕身体中心转，turn 是几个 90 度，可以是小数
+            a = turn * math.pi / 2
+            ca, sa = math.cos(a), math.sin(a)
+            pts = []
+            for u, v in ((x, y), (x + w, y), (x + w, y + h), (x, y + h)):
+                u, v = u - 9, v - 12.5
+                pts += [round((9 + u * ca - v * sa + dx) * p), round((12.5 + u * sa + v * ca + dy) * p)]
+            self.cv.create_polygon(*pts, fill=color, width=0)
+            return
         x, y = x + dx, y + dy
-        self.cv.create_rectangle(round(x * p), round(y * p), round((x + w) * p), round((y + h) * p),
-                                 fill=color, width=0)
+        if not self.soft:
+            self.cv.create_rectangle(round(x * p), round(y * p), round((x + w) * p), round((y + h) * p),
+                                     fill=color, width=0)
+            return
+        # 歪的时候切成一行行错开，像素画就是这么斜的
+        n = max(1, round(h / 0.75)) if abs(self.rig.lean.x) * h > 0.8 else 1
+        for i in range(n):
+            y0, y1 = y + h * i / n, y + h * (i + 1) / n
+            mid = (y0 + y1) / 2
+            x0, x1 = self.rig.place(x, mid)[0], self.rig.place(x + w, mid)[0]
+            self.cv.create_rectangle(round(x0 * p), round(self.rig.place(x, y0)[1] * p),
+                                     round(x1 * p), round(self.rig.place(x, y1)[1] * p), fill=color, width=0)
 
     def progress(self, code):
         """这个表演做到哪了，0~1。"""
-        return 1 - min(1, max(0, self.left / (TRICKS[code][1] if code in TRICKS else tricks.FIDGETS[code])))
+        return 1 - min(1, max(0, (self.left - self.frac) / (TRICKS[code][1] if code in TRICKS else tricks.FIDGETS[code])))
 
     def worn(self, slot):
         return next(items for _, key, items in SLOTS if key == slot).get(self.outfit[slot].get(), ())
 
     def line(self, pts, color, wide=0.4):
         p = self.px
+        if self.soft:
+            pts = [self.rig.place(*q) for q in pts]
         self.cv.create_line(*[v * p for q in pts for v in q], fill=color, width=max(1, round(p * wide)))
 
     def gaze(self):
@@ -735,24 +796,47 @@ class Clawd:
 
     def draw(self):
         self.cv.delete("all")
-        t = self.t
+        t = motion.Frame(self.t + self.frac)
+        rig, p = self.rig, self.px
         held = self.grab is not None and self.moved
         flying = held or self.mode is not None
         s = self.agent or self.state
         asleep = s == "sleep" and not flying
         walking = s == "walk" and not flying
-
-        leg = 1 if asleep else 2
         trick = s if (s in TRICKS or s in tricks.FIDGETS) and not flying else None
         k = self.progress(trick) if trick else 0
-        bob = 1 if s in ("idle", "think", "juggle") and not flying and t // 22 % 2 else 0
-        if trick == "dance":
-            bob = t // 7 % 2
-        elif trick == "lift":
-            bob = 0 if t // 18 % 2 else 1
-        elif trick == "stretch":
-            bob = -1
-        top = GROUND - leg - 7 + bob
+        rig.begin(t, (s, flying))
+
+        # 身体该是什么姿势，交给弹簧去追
+        vx, vy = self.vel
+        if flying:
+            tall, lean, face = 1, 0, 0
+            if held:
+                lean = max(-2.6, min(2.6, vx * 1.1))
+            elif self.mode == "jet":
+                tall, lean = (0.9 if self.mt < 14 else 1.08), max(-1.8, min(1.8, vx * 0.9))
+                face = max(-1, min(1, vx))
+            elif self.mode == "chute" and self.mt > 10:
+                lean = -math.sin(self.mt / 14) * 1.3
+            else:
+                tall = 1 + min(0.2, abs(vy) * 0.12)
+        else:
+            tall, lean, face = motion.drive(self, s, trick, t, k)
+        if self.wind:
+            tall = 0.7
+        rig.base = 9 if flying else GROUND     # 离地时绕着头晃，站着时绕着脚晃
+        if trick in tricks.SOLO:
+            rig.tall.snap(1)
+            rig.lean.snap(0)
+        rig.follow(rig.tall, tall)
+        rig.follow(rig.lean, lean)
+        face = rig.follow(rig.face, face)
+        rig.follow(rig.hat, min(1.3, max(0, vy * 0.7)) if flying and not held else 0)
+        rig.follow(rig.swing, -rig.lean.v * 5 - (vx * 1.2 if flying or s in tricks.MOVE else 0))
+
+        leg = 1 if asleep else 2
+        top = GROUND - leg - 7
+        self.soft = trick not in tricks.SOLO
 
         if self.mode == "jet" and not held:
             self.draw_jet(t, top)
@@ -767,33 +851,57 @@ class Clawd:
             tricks.BACK[trick](self, t, k, top)
         self.pose = tricks.POSE[trick](self, t, k) if trick in tricks.POSE else (0, 0, 0)
 
-        # 四条腿：走路时交替抬起，拎起来时乱蹬
-        for i, x in enumerate((4, 6, 11, 13)):
-            lift = (walking or held) and (i + t // 5) % 2
-            self.box(x, GROUND - leg - 1, 1, leg + (0 if lift else 1), BODY)
+        self.draw_legs(s, t, leg, walking, held, flying, face)
         if self.outfit["extra"].get() == "披风":
-            sway = math.sin(t / (3 if flying or walking else 12)) * (0.8 if flying or walking else 0.3)
+            fast = flying or s in tricks.MOVE
+            sway = math.sin(t / (3 if fast else 12)) * (0.8 if fast else 0.3) + rig.swing.x * 0.5
             self.box(2, top + 1, 14, 5.5, "#8E1F2F")
             self.box(1.5 + sway, top + 4, 15, GROUND - top - 4.6, "#A82836")
         self.box(3, top, 12, GROUND - leg - top, BODY)
+        side = abs(face) * 2.3                 # 侧过身时，后面露出一条深色的侧面
+        if side > 0.3:
+            self.box(3 if face > 0 else 15 - side, top, side, GROUND - leg - top, SHADE)
 
         # 两只钳子
         ly = ry = top + 3
         if self.mode == "jet" and not held:
-            ly = ry = top + 3
-        elif s == "done" or flying:
-            ly = ry = top + (t // 4 % 2)
+            ly = ry = top + 3.6 + math.sin(t / 2) * 0.3
+        elif self.mode == "chute" and self.mt > 10 and not held:
+            ly = ry = top
+        elif held:
+            ly, ry = top + 1 + math.sin(t / 1.7) * 1.4, top + 1 - math.sin(t / 1.7) * 1.4
+        elif flying:                          # 跳起来时钳子举过头，像兔耳朵
+            ly = ry = top - 1.4 if vy < 0.2 else top + 0.4
+        elif self.wind:
+            ly = ry = top + 4.6
+        elif s == "done":
+            ly = ry = top - 0.6 + math.sin(math.pi * t / 4) * 0.9
         elif s == "wave":
-            ry = top - 1 + (t // 6 % 2) * 2
+            ry = top - 0.8 + math.sin(math.pi * t / 6) * 1.4
+        elif s == "dance":
+            swing = math.sin(math.pi * t / 18) * 2.6
+            ly, ry = top + 1.8 + swing, top + 1.8 - swing
+        elif s == "stretch":
+            ly = ry = top + 4.5 if k < 0.15 else top - 1.2
+        elif walking:
+            swing = math.sin(math.pi * t / 10) * 0.8
+            ly, ry = top + 3 + swing, top + 3 - swing
         elif trick in tricks.HANDS:
             ly, ry = tricks.HANDS[trick](self, t, k, top)
+        ly, ry = (top + rig.follow(q, v - top) for q, v in zip(rig.arms, (ly, ry)))
         if (trick in (None, "dance", "stretch") or trick in tricks.HANDS) and (s != "work" or flying):
-            self.box(1, ly, 2, 2, BODY)
-            self.box(15, ry, 2, 2, BODY)
+            tuck = abs(face) * 0.7             # 侧身时，远的那只收进去一点
+            self.box(1 + (tuck if face < 0 else 0), ly, 2.2, 2, SHADE if face > 0.35 else BODY)
+            self.box(14.8 - (tuck if face > 0 else 0), ry, 2.2, 2, SHADE if face < -0.35 else BODY)
 
-        self.draw_eyes(s, t, top, asleep, walking, tricks.LOOK[trick](t, k) if trick in tricks.LOOK else None)
+        self.draw_eyes(s, t, top, asleep, walking, tricks.LOOK[trick](t, k) if trick in tricks.LOOK else None, face, flying)
         for _, key, items in SLOTS[::-1]:     # 配饰、眼镜、帽子
             for x, y, w, h, color in items.get(self.outfit[key].get(), ()):
+                if key == "hat":              # 帽子慢半拍：越高的地方甩得越远，下落时会飘起来
+                    x += max(-1.6, min(1.6, rig.swing.x)) * max(0, -y) / 4
+                    y -= rig.hat.x
+                elif key == "glasses" or w < 5:
+                    x += face * 0.9
                 self.box(x, top + y, w, h, color)
         self.pose = (0, 0, 0)
         if trick in tricks.FRONT:
@@ -803,11 +911,38 @@ class Clawd:
         if not held and self.mode not in ("jet", "chute"):
             self.draw_prop(s, t, top, flying)
 
+        self.soft = False
         self.draw_love()
         if asleep:
-            for i in range(t // 20 % 4):
-                self.cv.create_text((12 + i * 1.8) * self.px, (7 - i * 2) * self.px, text="z", fill=CREAM if self.outfit["hat"].get() else BODY,
-                                    font=(MONO, -int(self.px * (2 + i * 0.6)), "bold"))
+            for i in range(3):                # 一串 z 慢慢往上飘
+                u = (t / 80 + i / 3) % 1
+                self.cv.create_text((11.5 + u * 5 + math.sin(u * 7) * 0.5) * p, (8 - u * 7) * p, text="z",
+                                    fill=CREAM if self.outfit["hat"].get() else BODY,
+                                    font=(MONO, -max(1, int(p * (1.2 + u * 1.8))), "bold"))
+
+    def draw_legs(self, s, t, leg, walking, held, flying, face):
+        """四条腿，每条三节，迈步时膝盖会弯。"""
+        splay = max(0, 0.93 - self.rig.tall.x) * 5       # 压扁时腿往外撇
+        for i, x in enumerate((4, 6, 11, 13)):
+            dx = (i - 1.5) * splay * 0.6
+            up = 0
+            if walking:                       # 步幅和走的速度对得上，脚不打滑
+                a = math.pi * t / 10 + (0, 2.2, 3.6, 5.4)[i]
+                dx, up = -math.cos(a) * 1.1 * self.dir, max(0, math.sin(a)) * 0.9
+            elif held:
+                a = t / 2.2 + i * 1.7
+                dx, up = math.sin(a) * 0.9 - self.rig.lean.x * 0.3, max(0, math.cos(a)) * 0.6
+            elif flying:
+                dx = (i - 1.5) * 0.35 * math.sin(t / 3)
+            elif s == "dance":                # 重心在哪边，另一边的腿就点一下
+                w = math.sin(math.pi * t / 18)
+                up = max(0, w if i < 2 else -w) * 0.8
+                dx += (-0.5 if i < 2 else 0.5) * up
+            color = SHADE if face > 0.5 and i == 0 or face < -0.5 and i == 3 else BODY
+            foot, hip = GROUND - up, GROUND - leg - 0.6
+            for j in range(3):
+                y0, y1 = hip + (foot - hip) * j / 3, hip + (foot - hip) * (j + 1) / 3
+                self.box(x + dx * (0, 0.35, 1)[j], y0, 1, y1 - y0, color)
 
     def draw_love(self):
         if self.love:
@@ -822,7 +957,8 @@ class Clawd:
         self.box(x + 0.8, y, 1, 0.5, color)
 
     def draw_trick(self, s, t, top):
-        hand = lambda x, y: self.box(x, y, 2, 2, BODY)
+        hand = lambda x, y: self.box(*self.rig.hand(x, y), 2, 2, BODY)
+        beat = motion.beat
         if s in ("dance", "guitar"):          # 飘音符
             for i, (x, c) in enumerate(((0.2, "#5B8DEF"), (15.6, HEART))):
                 self.note(x + math.sin(t / 8 + i) * 0.3, 6 - (t / 9 + i * 3) % 6, c)
@@ -832,8 +968,8 @@ class Clawd:
             self.box(5, top + 2.9 + 1.2, 4, 3.4, "#7A2E1D")
             self.box(8.5, top + 4.4, 3, 2.6, "#7A2E1D")
             self.box(7.4, top + 5, 1.5, 1.5, "#F2C14E")
-            hand(5.6 + t // 5 % 2, top + 5)
-            hand(13.6 - t // 15 % 2, top + 3.4)
+            hand(5.4 + beat(t, 5) * 1.6, top + 5)
+            hand(13.6 - beat(t, 15) * 1.4, top + 3.4)
         elif s == "lasso":                    # 头顶转绳圈
             hand(1, top + 3)
             hand(15, top - 1)
@@ -859,8 +995,9 @@ class Clawd:
             hand(13.2, top + 5)
         elif s == "coffee":
             sip = t // 35 % 3 == 2
-            y = top + (3.6 if sip else 5)
-            x = 8 if sip else 11
+            u = t % 105
+            near = motion.ease((u - 58) / 12) * (1 - motion.ease((u - 97) / 8))     # 端到嘴边再放下
+            x, y = 11 - near * 3, top + 5 - near * 1.4
             hand(1, top + 3)
             self.box(x, y, 3, 2.8, CREAM)
             self.box(x, y, 3, 0.6, "#6B4226")
@@ -871,7 +1008,7 @@ class Clawd:
                     self.box(x + 0.6 + i * 1.3 + math.sin(t / 6 + i) * 0.3, y - 1.2 - (t / 10 + i) % 2, 0.5, 0.9, "#DCDCE0")
         elif s == "snack":
             left = 3 - min(3, t // 50 % 4)    # 越咬越小
-            chew = t // 5 % 2
+            chew = beat(t, 5)
             hand(1, top + 3)
             self.box(8, top + 4.6, 2, 0.5 + chew * 0.5, EYE)
             if left:
@@ -883,15 +1020,15 @@ class Clawd:
                     self.box(9 + i, top + 6 + (t / 6 + i) % 3, 0.4, 0.4, "#F0CF94")
             hand(10 + left * 1.1, top + 4.6)
         elif s == "lift":                     # 杠铃
-            y = top - (3.5 if t // 18 % 2 else -1)
-            if self.outfit["hat"].get() and t // 18 % 2:
-                y -= 2
+            y = top + 1 - motion.ease(beat(t, 18) * 1.6 - 0.3) * 4.5
+            if self.outfit["hat"].get():
+                y -= 2 * beat(t, 18)
             self.box(0.5, y + 0.8, 17, 0.5, "#9AA1AC")
             for x in (0, 16.6):
                 self.box(x, y - 0.6, 1.4, 3.4, "#3A3F47")
             hand(1.6, y + 0.4)
             hand(14.4, y + 0.4)
-            for x in (1.9, 15.1):             # 伸长的胳膊
+            for x in (1.9, 15):               # 伸长的胳膊
                 self.box(x, min(y + 1, top + 3), 1.1, abs(top + 3 - y) + 1, BODY)
             if not t // 18 % 2:
                 self.box(15.8, top - 1.5, 0.6, 1, "#7FB6F0")
@@ -910,12 +1047,13 @@ class Clawd:
 
     def draw_jet(self, t, top):
         """背后两个燃料罐，点火后喷火。"""
+        beat = motion.beat
         for x in (1.2, 14.8):
             self.box(x + 0.5, top - 1, 1, 1, "#C0392B")
             self.box(x, top, 2, 5.5, "#B9C0CA")
             self.box(x, top + 1.2, 2, 0.6, "#7C8694")
             self.box(x + 0.4, top + 5.5, 1.2, 0.7, "#4A4F57")
-            n = (1.5 if self.mt < 14 else 4.5) + t // 2 % 2
+            n = (1.5 if self.mt < 14 else 4.5) + beat(t, 2) + math.sin(t * 1.9 + x) * 0.4
             y = top + 6.2
             self.box(x, y, 2, n * 0.5, "#F2B430")
             self.box(x + 0.4, y + n * 0.5, 1.2, n * 0.5, "#E8642C")
@@ -923,7 +1061,7 @@ class Clawd:
 
     def draw_chute(self, top):
         """红白条纹伞，两根绳子拉到钳子上。"""
-        k = min(1, (self.mt - 10) / 8)        # 慢慢撑开
+        k = motion.ease((self.mt + self.frac - 10) / 8)        # 慢慢撑开
         p, half = self.px, 9 * k
         for x0, x1 in ((9 - half + 0.3, 2), (9 + half - 0.3, 16), (9 - half / 3, 2), (9 + half / 3, 16)):
             self.cv.create_line(x0 * p, 4 * p, x1 * p, (top + 1) * p, fill="#E9E2D8", width=max(1, p // 4))
@@ -931,7 +1069,7 @@ class Clawd:
             for i in range(6):
                 self.box(9 + (i - 3) * half * w / 3, row, half * w / 3, 1, ("#E8456B", CREAM)[i % 2])
 
-    def draw_eyes(self, s, t, top, asleep, walking, look=None):
+    def draw_eyes(self, s, t, top, asleep, walking, look=None, face=0, flying=False):
         gx, gy = 0, 0
         if look:
             mood, gx, gy = look
@@ -950,25 +1088,28 @@ class Clawd:
             gx, gy = math.sin(t / 10) * 0.5 if s == "read" else 0, 0.5
         elif s in ("bubbles", "lasso"):
             gx, gy = 0.6, -0.5
+        ex, ey = self.rig.eyes
+        gx, gy = self.rig.follow(ex, gx * (1 - abs(face) * 0.6)) + face * 0.9, self.rig.follow(ey, gy)
+        tall = 2 + min(1.2, max(0, self.rig.tall.x - 1.04) * 9)      # 身子拉长时瞪大眼
         for x in (5, 12) if not look or look[0] != "none" else ():
             if s == "dizzy":          # 转圈圈
                 a = t / 4
                 self.box(x - 0.6, top + 1.6, 2.2, 2.2, CREAM)
                 self.box(x + 0.1 + math.cos(a) * 0.7, top + 2.3 + math.sin(a) * 0.7, 0.8, 0.8, EYE)
             elif s == "stretch" or s == "lift" and not t // 18 % 2 or s == "coffee" and t // 35 % 3 == 2:
-                self.box(x - 0.5, top + 3, 2, 0.5, EYE)
+                self.box(x - 0.5 + face * 0.9, top + 3, 2, 0.5, EYE)
             elif s == "error":          # ×  ×
                 for i, j in ((0, 0), (2, 0), (1, 1), (0, 2), (2, 2)):
                     self.box(x - 0.4 + i * 0.6, top + 1.8 + j * 0.6, 0.6, 0.6, EYE)
             elif s == "done":         # ^  ^
                 for i, j in ((0, 1), (1, 0), (2, 1)):
-                    self.box(x - 0.5 + i * 0.7, top + 2 + j * 0.7, 0.7, 0.7, EYE)
+                    self.box(x - 0.5 + face * 0.9 + i * 0.7, top + 2 + j * 0.7, 0.7, 0.7, EYE)
             elif asleep:
-                self.box(x - 0.5, top + 3, 2, 0.5, EYE)
-            elif t % 110 < 5:
-                self.box(x + gx, top + 3 + gy, 1, 0.5, EYE)
-            else:
-                self.box(x + gx, top + 2 + gy, 1, 2, EYE)
+                self.box(x - 0.5 + face * 0.9, top + 3, 2, 0.5, EYE)
+            else:                             # 眨眼时合上再睁开
+                u = t % 110
+                h = max(0.4, tall * min(1, abs(u - 3) / 3)) if not flying else tall
+                self.box(x + gx, top + 3 + gy - h / 2, 1, h, EYE)
 
     def draw_prop(self, s, t, top, flying):
         if s == "work" and not flying and self.style % 3:
@@ -977,7 +1118,7 @@ class Clawd:
             self.box(4.5, GROUND - 4.2, 9, 3.7, "#4A4F57")
             self.box(8.5, GROUND - 2.8, 1, 1, "#C9CED6")
             self.box(3.5, GROUND - 0.6, 11, 0.6, "#2F333A")
-            a = t // 4 % 2
+            a = motion.beat(t, 4)
             self.box(2, GROUND - 3 + a, 2.5, 2, BODY)
             self.box(13.5, GROUND - 2 - a, 2.5, 2, BODY)
         elif s == "think" and self.style % 3:

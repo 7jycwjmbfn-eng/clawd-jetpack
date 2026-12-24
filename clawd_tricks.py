@@ -7,6 +7,7 @@ FRONT 画在身体前面，BACK 画在身体后面，POSE 让整个身体挪动�
 import math
 
 import clawd_skate
+from clawd_motion import beat, ease
 
 GOLD, RED, CREAM, DARK, BLUE, GREEN, PINK = "#F2C14E", "#D63B4B", "#FFF8F0", "#2B2B33", "#5B8DEF", "#5FB58A", "#E8456B"
 WOOD, BODY = "#8A5A33", "#D97757"
@@ -18,7 +19,7 @@ FIDGETS = {"look": 80, "yawn": 70, "snap": 60}
 
 
 def hand(c, x, y):
-    c.box(x, y, 2, 2, BODY)
+    c.box(*c.rig.hand(x, y), 2, 2, BODY)
 
 
 def rise(c, mouth, up, parts):
@@ -85,7 +86,7 @@ def flip_pose(c, t, k):
     u = (k * 2 % 1 - 0.15) / 0.6              # 连翻两个，每个前后都站稳一下
     if not 0 < u < 1:
         return 0, 0, 0
-    return 0, -4.5 * math.sin(math.pi * u), int(u * 4 + 0.5) % 4
+    return 0, -4.5 * math.sin(math.pi * u), ease(u) * 4
 
 
 # ---------- 雪橇、赛车、坐云、打坐、街舞、草裙舞 ----------
@@ -118,7 +119,7 @@ def sled_bump(t):
 def car(c, t, k, top):
     def part(x, y, w, h, color):
         c.box(side(c, x, w), y, w, h, color)
-    shake = t // 3 % 2 * 0.15
+    shake = beat(t, 3) * 0.2
     y = top + 4.2 + shake
     part(1.2, y + 0.4, 12.2, 3.4, RED)
     part(13.4, y + 1.2, 3.8, 2.6, RED)
@@ -173,12 +174,13 @@ def meditate(c, t, k, top):
 def breakdance_pose(c, t, k):
     """先踩两步，再贴地转圈，最后倒立定住。"""
     tall = max([0] + [-y for _, y, *_ in c.worn("hat")])    # 倒立时给帽子留地方
-    if k < 0.3 or k > 0.94:
+    if k < 0.3:
         return math.sin(t / 4) * 0.9, -abs(math.sin(t / 4)) * 0.7, 0
-    turn = t // 4 % 4 if k < 0.68 else 2
-    if turn == 2:
-        return (math.sin(t / 3) * 0.4 if k >= 0.68 else 0), -tall, 2
-    return 0, (0, -3.5, 0, -3.5)[turn], turn
+    # 转 6 圈半停在倒立，最后翻回来站好
+    turn = 26 * ease((k - 0.3) / 0.38) + 2 * ease((k - 0.92) / 0.07)
+    down = (1 - math.cos(turn * math.pi / 2)) / 2             # 倒过来多少
+    kick = math.sin(t / 3) * 0.4 if 0.68 < k < 0.92 else 0
+    return kick, -tall * down - 3.5 * abs(math.sin(turn * math.pi / 2)), turn
 
 
 def breakdance(c, t, k, top):
@@ -205,24 +207,24 @@ def luau(c, t, k, top):
 
 # ---------- 打鼓、打游戏、画画 ----------
 def drums(c, t, k, top):
-    l, r = t // 5 % 2, (t // 5 + 1) % 2
+    l, r = beat(t, 5) ** 2, beat(t + 5, 5) ** 2             # 两根鼓槌轮流落下
     for i, (x, color) in enumerate(((0.2, BLUE), (15.6, PINK))):
         c.note(x + math.sin(t / 8 + i) * 0.3, 6 - (t / 9 + i * 3) % 6, color)
     for x, hit in ((0, l), (14.4, r)):        # 两片镲
         c.box(x + 1.6, top + 4, 0.4, GROUND - top - 4, "#7C8694")
         c.box(x, top + 3.4 + hit * 0.3, 3.6, 0.5, GOLD)
-    kick = t // 10 % 2 * 0.3
+    kick = beat(t, 5) ** 3 * 0.4
     c.box(5 - kick, top + 4.6, 8 + kick * 2, 4.4, RED)
     c.box(5.8 - kick, top + 5.1, 6.4 + kick * 2, 3.4, CREAM)
     c.box(8.2, top + 6, 1.6, 1.4, GOLD)
     for x, tip, hit in ((2.4, 1, l), (13.6, 17, r)):
-        y = top + (2.6 if hit else 0.4)
-        c.line([(x + 1, y + 1), (tip, y + (0.8 if hit else -1.4))], WOOD, 0.45)
+        y = top + 0.4 + hit * 2.2
+        c.line([(x + 1, y + 1), (tip, y - 1.4 + hit * 2.2)], WOOD, 0.45)
         hand(c, x, y)
 
 
 def game(c, t, k, top):
-    y = top + 4.3 + t // 9 % 2 * 0.2
+    y = top + 4.3 + beat(t, 9) * 0.3
     c.box(3.6, y, 10.8, 4.2, "#4B3B8F")
     c.box(5.8, y + 0.5, 6.4, 3.2, "#1D2B2A")
     f = t // 6 % 8                            # 屏幕里的小飞船打砖块
@@ -236,8 +238,8 @@ def game(c, t, k, top):
     c.box(4, y + 1.8, 1.2, 0.4, CREAM)
     c.box(12.8, y + 1.3, 0.6, 0.6, PINK)
     c.box(13.4, y + 2.1, 0.6, 0.6, GREEN)
-    hand(c, 2.2, y + 1.6 + t // 5 % 2 * 0.4)
-    hand(c, 13.8, y + 2 - t // 4 % 2 * 0.4)
+    hand(c, 2.2, y + 1.6 + beat(t, 5) * 0.6)
+    hand(c, 13.8, y + 2 - beat(t, 4) * 0.6)
 
 
 PICTURE = [(0, 0, 8, 3.8, "#BFE0F5"), (5.8, 0.4, 1.4, 1.4, GOLD), (0.8, 0.6, 2, 0.6, "#FFFFFF"), (1.4, 0.3, 1, 0.4, "#FFFFFF"),
@@ -275,11 +277,11 @@ def fish(c, t, k, top):
     pull = math.sin(t / 2) * 0.4 if 0.6 < k <= 0.72 else 0
     tip = (16.6, top - (4 if not 0.6 < k <= 0.72 else 2.6) + pull)
     c.box(14.2, GROUND - 0.7, 3.8, 0.7, "#4A90C8")          # 一小汪水
-    c.box(14.8 + t // 12 % 2 * 0.6, GROUND - 0.6, 1.4, 0.25, "#BFE0F5")
+    c.box(14.8 + beat(t, 12) * 0.8, GROUND - 0.6, 1.4, 0.25, "#BFE0F5")
     hand(c, 1, top + 3)
     if caught:
         y = top - 1.2 + math.sin(t / 5) * 0.3
-        flap = t // 4 % 2 * 0.5
+        flap = beat(t, 4) * 0.6
         c.line([tip, (16.6, y)], CREAM, 0.2)
         c.box(15.6, y, 2, 3, BLUE)
         c.box(16, y + 0.6, 0.5, 0.5, DARK)
@@ -302,7 +304,7 @@ RABBIT = [(7.5, 0, 0.9, 2.2, "#FFFFFF"), (9.6, 0, 0.9, 2.2, "#FFFFFF"), (7.8, 0.
 
 def magic(c, t, k, top):
     mouth = top + 5.6
-    up = min(1, max(0, (k - 0.4) / 0.15)) * 5 + (t // 8 % 2 * 0.3 if k > 0.55 else 0)
+    up = min(1, max(0, (k - 0.4) / 0.15)) * 5 + (beat(t, 8) * 0.4 if k > 0.55 else 0)
     if k > 0.4:
         rise(c, mouth, up, RABBIT)
     c.box(5, mouth, 8, 0.7, DARK)
@@ -349,8 +351,8 @@ def snowman(c, t, k, top):
         c.box(13.2, 7.4, 4.2, 0.5, DARK)
         c.box(14, 5.6, 2.6, 1.9, DARK)
     busy = k < 0.65
-    hand(c, 0, top + 3 if busy else top - 1 + t // 5 % 2)
-    hand(c, 11.4, (top + 6 - min(k, 0.5) * 4 if busy else top + 4) + (t // 5 % 2 * 0.6 if busy else 0))
+    hand(c, 0, top + 3 if busy else top - 1.4 + beat(t, 5) * 1.6)
+    hand(c, 11.4, (top + 6 - min(k, 0.5) * 4 if busy else top + 4) + (beat(t, 5) * 0.9 if busy else 0))
 
 
 DUCK = [(7.6, 0, 2.8, 2.4, GOLD), (8.2, 0.7, 0.5, 0.6, DARK), (6.6, 1.1, 1.1, 0.7, "#F08A3C"), (7, 2.3, 4.2, 2.4, GOLD),
@@ -362,7 +364,7 @@ def gift(c, t, k, top):
     opened = k > 0.4
     shake = math.sin(t * 1.3) * 0.4 if k < 0.35 and t // 15 % 2 else 0
     if opened:
-        rise(c, y, min(1, (k - 0.4) / 0.12) * 4.6 + t // 8 % 2 * 0.2, DUCK)
+        rise(c, y, min(1, (k - 0.4) / 0.12) * 4.6 + beat(t, 8) * 0.3, DUCK)
         for i in range(8):                    # 彩带往外喷
             u = min(1, (k - 0.4) / 0.35)
             if u < 1:
@@ -379,8 +381,8 @@ def gift(c, t, k, top):
         c.box(13.4, GROUND - 1.2, 4.4, 1.2, "#4E9A74")
         c.box(15, GROUND - 1.2, 1.2, 1.2, RED)
     if opened:
-        hand(c, 1, top - 1 + t // 5 % 2)
-        hand(c, 15, top - t // 5 % 2)
+        hand(c, 1, top - 1.3 + beat(t, 5) * 1.6)
+        hand(c, 15, top + 0.3 - beat(t, 5) * 1.6)
     else:
         hand(c, 3.6 + shake, y + 0.6)
         hand(c, 12.4 + shake, y + 0.6)
@@ -419,11 +421,12 @@ def yawn(c, t, k, top):
 
 def snap(c, t, k, top):
     """举起钳子咔咔夹两下。"""
-    shut = t // 6 % 2
+    shut = beat(t, 6) > 0.6
+    open_ = 1 - beat(t, 6)
     for x in (0.4, 14.6):
         c.box(x, top + 0.6, 3, 1.4, BODY)
-        c.box(x, top - 1 + shut * 0.6, 1.2, 1.8, BODY)
-        c.box(x + 1.8, top - 1 + shut * 0.6, 1.2, 1.8, BODY)
+        c.box(x, top - 0.4 - open_ * 0.9, 1.2, 1.8, BODY)
+        c.box(x + 1.8, top - 0.4 - open_ * 0.9, 1.2, 1.8, BODY)
         if shut:
             c.box(x + 1, top - 0.4, 1, 1, BODY)
             c.box(x + 1.2, top - 2, 0.5, 0.8, GOLD)
@@ -441,7 +444,7 @@ POSE = {
     "skate": lambda c, t, k: (0, -1.3 - ollie(t), 0),
     "snowman": lambda c, t, k: (-1, 0, 0),
     "sled": lambda c, t, k: (0, -1.9 - sled_bump(t), 0),
-    "car": lambda c, t, k: (0, -1 + t // 3 % 2 * 0.15, 0),
+    "car": lambda c, t, k: (0, -1 + beat(t, 3) * 0.2, 0),
     "cloud": lambda c, t, k: (0, -1.7 + math.sin(t / 14) * 0.5, 0),
     "meditate": lambda c, t, k: (0, lift_off(k) * (-2.2 + math.sin(t / 16) * 0.6), 0),
     "breakdance": breakdance_pose,
@@ -450,12 +453,12 @@ POSE = {
 # 用主程序的钳子，这里给出左右两只的高度；不在这里的动作自己画钳子
 HANDS = {
     "flip": lambda c, t, k, top: (top, top) if flip_pose(c, t, k)[1] else (top + 3, top + 3),
-    "skate": lambda c, t, k, top: (top + 1 + t // 8 % 2, top + 2 - t // 8 % 2),
+    "skate": lambda c, t, k, top: (top + 0.6 + beat(t, 11) * 2, top + 2.6 - beat(t, 11) * 2),
     "hula": lambda c, t, k, top: (top + 1, top + 1),
     "look": lambda c, t, k, top: (top + 3, top + 3),
-    "sled": lambda c, t, k, top: (top - 1 + t // 4 % 2,) * 2,
-    "cloud": lambda c, t, k, top: (top + 3, top - 1 + t // 6 % 2 * 2 if t % 120 < 40 else top + 3),
-    "breakdance": lambda c, t, k, top: ((top, top + 4) if t // 8 % 2 else (top + 4, top)) if k < 0.3 else (top + 1, top + 1),
+    "sled": lambda c, t, k, top: (top - 1.4 + beat(t, 4) * 1.2,) * 2,
+    "cloud": lambda c, t, k, top: (top + 3, top - 1.2 + beat(t, 6) * 2.4 if t % 120 < 40 else top + 3),
+    "breakdance": lambda c, t, k, top: (top + beat(t, 12) * 4, top + 4 - beat(t, 12) * 4) if k < 0.3 else (top + 1, top + 1),
     "luau": lambda c, t, k, top: (top + 1 + math.sin(t / 5) * 1.5, top + 1 + math.sin(t / 5 + 0.8) * 1.5),
 }
 MOVE = {"walk": 0.22, "skate": 0.5, "ice": clawd_skate.speed, "sled": 0.5, "car": 0.7}      # 会移动的动作，每帧走多少格；也可以是按进度算的函数
@@ -486,23 +489,24 @@ LOOK = {
 # ---------- AI 状态的其他画法（第一种在主程序里） ----------
 def hammer(c, t, top):
     """叮叮当当敲铁砧。"""
-    down = t % 16 < 5
+    u = t % 16
     c.box(4.5, GROUND - 3.4, 8, 1.2, "#6B7280")
     c.box(6.5, GROUND - 2.2, 4, 1.2, "#4A4F57")
     c.box(5.5, GROUND - 1, 6, 1, "#4A4F57")
     c.box(6.6, GROUND - 4.2, 3.4, 0.8, "#F08A3C")
     hand(c, 3, GROUND - 5)
-    if down:
-        c.box(9.8, GROUND - 5.4, 5, 0.6, WOOD)
-        c.box(8, GROUND - 6.2, 2, 2, "#9AA1AC")
-        hand(c, 14, GROUND - 6)
-        for i in range(4):
-            u = t % 16 / 5
-            c.box(8.6 + (i - 1.5) * 2.4 * u, GROUND - 4.6 - u * (2 + i % 2), 0.5, 0.5, GOLD)
-    else:
-        c.box(15.6, top - 2.6, 0.6, 4.6, WOOD)
-        c.box(14.4, top - 3.4, 3, 1.6, "#9AA1AC")
-        hand(c, 15, top + 1.6)
+    up = ease((u - 4) / 8) * (1 - ease((u - 13) / 3) ** 2)     # 慢慢举，猛地砸
+    a = math.pi - up * math.pi * 0.62                         # 锤柄的角度，平着往左是砸到
+    hx, hy = 15, GROUND - 5 - up * 2.4
+    tx, ty = hx + math.cos(a) * 5.6, hy - math.sin(a) * 5.6
+    c.line([(hx, hy), (tx, ty)], WOOD, 0.6)
+    c.box(tx - 1.2, ty - 1, 2.4, 2, "#9AA1AC")
+    c.box(hx - 1, hy - 1, 2, 2, BODY)
+    if u < 6:                                 # 火星
+        for i in range(5):
+            v = u / 6
+            size = 0.6 * (1 - v) + 0.1
+            c.box(8.6 + (i - 2) * 2.2 * v, GROUND - 4.6 - math.sin(math.pi * v) * (2 + i % 2 * 1.4), size, size, GOLD)
 
 
 def write(c, t, top):
@@ -549,7 +553,7 @@ def bulb(c, t):
 
 def trophy(c, t, top):
     """举起奖杯，一闪一闪。"""
-    y = top - 5 + t // 4 % 2
+    y = top - 5 + beat(t, 4) * 1.1
     c.box(14, y, 3.4, 2.4, GOLD)
     c.box(13.2, y + 0.4, 0.8, 1.2, "#E0A800")
     c.box(17.2, y + 0.4, 0.8, 1.2, "#E0A800")

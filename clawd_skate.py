@@ -154,6 +154,7 @@ def figure(c, f, mood):
     C, S = round(cos(a), 2), round(sin(a), 2)
     wide, back_edge, front_edge, eyes = VIEWS[view]
     dots = {}
+    c.pose = (0, -lift, 0)                                    # 离地是连续的，不按格子跳
 
     def put(x, y, w, h, color):
         for j in range(int(y), int(y + h)):
@@ -165,8 +166,8 @@ def figure(c, f, mood):
         return int(math.floor(v / DOT + 0.5))
 
     # 竖向以冰面为 0，往上是负数
-    beat = 1 if view != 2 and lift < 0.1 and sin(f / 4.5) > 0.6 else 0     # 跟着拍子压扁一点
-    foot = -1 - px(lift)
+    beat = 0
+    foot = -1
     hip = foot - max(1, px(n * 0.8))
     head = hip - TALL + beat
     back = max(-(ox * C + oz * S) * way for ox, oz, _ in legs)               # 有腿往后伸时，身体往前让两点
@@ -297,6 +298,7 @@ def figure(c, f, mood):
         if min(q[2] for q in arms) >= 0 and not c.worn("glasses"):
             face()                                            # 钳子挥过脸时，眼睛还在最前面
         flush()
+    c.pose = (0, 0, 0)
 
 
 def skate(c, t, k, top):

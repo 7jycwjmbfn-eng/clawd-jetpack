@@ -36,6 +36,9 @@ class Canvas:
             x0, y0, x1, y1 = self.at((a, b, c, d))
             self.d.rectangle((x0, y0, x1 - 1, y1 - 1), fill=fill)
 
+    def create_polygon(self, *p, fill, width):
+        self.d.polygon(self.at(p), fill=fill)
+
     def create_line(self, *p, fill, width):
         self.d.line(self.at(p), fill=fill, width=width)
 
@@ -102,7 +105,7 @@ def run(n, each=None, until=None):
         if each:
             each(i)
         c.left = max(c.left, 50)          # 不让它自己换动作
-        c.tick()
+        c.step()
         frames.append(shot())
         if until and until():
             break
